@@ -4,8 +4,8 @@ from types import SimpleNamespace
 from typing import Generator
 
 from prowler.lib.check.check import (
+    _resolve_check_module,
     execute,
-    import_check,
     list_services,
     update_audit_metadata,
 )
@@ -27,6 +27,9 @@ from prowler.lib.scan.exceptions.exceptions import (
 from prowler.providers.common.models import Audit_Metadata, ProviderOutputOptions
 from prowler.providers.common.provider import Provider
 from prowler.providers.iac.iac_provider import IacProvider
+from prowler.providers.image.image_provider import ImageProvider
+
+SEVERITY_ORDER = {severity: index for index, severity in enumerate(Severity)}
 
 
 class Scan:
@@ -92,10 +95,10 @@ class Scan:
             except ValueError:
                 raise ScanInvalidStatusError(f"Invalid status provided: {s}.")
 
-        # Special setup for IaC provider - override inputs to work with traditional flow
-        if provider.type == "iac":
-            # IaC doesn't use traditional Prowler checks, so clear all input parameters
-            # to avoid validation errors and let it flow through the normal logic
+        # Special setup for IaC/Image providers - override inputs to work with traditional flow
+        if provider.type in ("iac", "image"):
+            # These providers don't use traditional Prowler checks, so clear all input parameters
+            # to avoid validation errors and let them flow through the normal logic
             checks = None
             services = None
             excluded_checks = None
@@ -160,10 +163,10 @@ class Scan:
                     )
 
         # Load checks to execute
-        if provider.type == "iac":
-            self._checks_to_execute = ["iac_scan"]  # Dummy check name for IaC
+        if provider.type in ("iac", "image"):
+            self._checks_to_execute = [f"{provider.type}_scan"]
         else:
-            self._checks_to_execute = sorted(
+            self._checks_to_execute = self._sort_checks(
                 load_checks_to_execute(
                     bulk_checks_metadata=self._bulk_checks_metadata,
                     bulk_compliance_frameworks=self._bulk_compliance_frameworks,
@@ -177,31 +180,64 @@ class Scan:
                 )
             )
 
-        # Exclude checks
+        # Validate excluded checks against the FULL provider catalog — not
+        # just the selected scope — so a global config can exclude a valid
+        # check even when that check is not part of a particular scoped run.
+        excluded_check_set: set[str] = set()
         if excluded_checks:
-            for check in excluded_checks:
-                if check in self._checks_to_execute:
-                    self._checks_to_execute.remove(check)
-                else:
-                    raise ScanInvalidCheckError(
-                        f"Invalid check provided: {check}. Check does not exist in the provider."
-                    )
+            excluded_check_set = set(excluded_checks)
+            if len(excluded_check_set) != len(excluded_checks):
+                raise ScanInvalidCheckError(
+                    "Duplicate excluded checks are not allowed."
+                )
+            unknown_checks = excluded_check_set.difference(self._bulk_checks_metadata)
+            if unknown_checks:
+                raise ScanInvalidCheckError(
+                    f"Invalid excluded check(s) provided: {sorted(unknown_checks)}."
+                )
 
-        # Exclude services
+        # Validate excluded services against the provider service catalog.
+        # Only resolve the catalog when there is something to check to avoid
+        # walking the provider package tree unnecessarily.
+        excluded_service_set: set[str] = set()
         if excluded_services:
-            for check in self._checks_to_execute:
-                if get_service_name_from_check_name(check) in excluded_services:
-                    self._checks_to_execute.remove(check)
-                else:
-                    raise ScanInvalidServiceError(
-                        f"Invalid service provided: {check}. Service does not exist in the provider."
-                    )
+            excluded_service_set = set(excluded_services)
+            if len(excluded_service_set) != len(excluded_services):
+                raise ScanInvalidServiceError(
+                    "Duplicate excluded services are not allowed."
+                )
+            unknown_services = excluded_service_set.difference(
+                list_services(provider.type)
+            )
+            if unknown_services:
+                raise ScanInvalidServiceError(
+                    f"Invalid excluded service(s) provided: {sorted(unknown_services)}."
+                )
+
+        if excluded_check_set or excluded_service_set:
+            previous_scope = self._checks_to_execute
+            selected_checks = {
+                check
+                for check in previous_scope
+                if check not in excluded_check_set
+                and get_service_name_from_check_name(check) not in excluded_service_set
+            }
+            # Only complain when exclusions actually emptied a non-empty
+            # scope. If the scope was already empty (e.g. a severity or
+            # category filter matched nothing) the exclusions did not
+            # cause the emptiness and the misleading error would obscure
+            # the real reason.
+            if previous_scope and not selected_checks:
+                raise ScanInvalidCheckError(
+                    "The scan configuration excludes every selected check."
+                )
+            self._checks_to_execute = self._sort_checks(selected_checks)
 
         self._number_of_checks_to_execute = len(self._checks_to_execute)
 
         # Set up service-based checks tracking
-        if provider.type == "iac":
-            service_checks_to_execute = {"iac": set(["iac_scan"])}
+        if provider.type in ("iac", "image"):
+            service_checks_to_execute = {provider.type: set([f"{provider.type}_scan"])}
         else:
             service_checks_to_execute = get_service_checks_to_execute(
                 self._checks_to_execute
@@ -210,6 +246,28 @@ class Scan:
 
         self._service_checks_to_execute = service_checks_to_execute
         self._service_checks_completed = service_checks_completed
+
+    def _sort_checks(self, checks) -> list[str]:
+        """Order checks by severity, highest first, then by name.
+
+        A long scan then stores its most valuable findings early.
+
+        Args:
+            checks: Check names to order.
+
+        Returns:
+            list[str]: The ordered check names.
+        """
+        return sorted(
+            checks,
+            key=lambda check: (
+                SEVERITY_ORDER.get(
+                    getattr(self._bulk_checks_metadata.get(check), "Severity", None),
+                    len(SEVERITY_ORDER),
+                ),
+                check,
+            ),
+        )
 
     @property
     def checks_to_execute(self) -> list[str]:
@@ -301,7 +359,12 @@ class Scan:
 
                     for report in iac_reports:
                         # Generate unique UID for the finding
-                        finding_uid = f"{report.check_metadata.CheckID}-{report.resource_name}-{report.resource_line_range}"
+                        finding_uid = (
+                            f"prowler-iac-{report.check_metadata.CheckID}-iac-"
+                            f"{report.region}-{report.resource_name}"
+                        )
+                        if report.resource_line_range:
+                            finding_uid += f"-{report.resource_line_range}"
 
                         # Convert status string to Status enum
                         status_enum = (
@@ -346,14 +409,88 @@ class Scan:
                     self._duration = int((end_time - start_time).total_seconds())
                     return
 
+            # Special handling for Image provider
+            elif self._provider.type == "image":
+                if isinstance(self._provider, ImageProvider):
+                    logger.info("Running Image scan with Trivy...")
+
+                    total_images = len(self._provider.images)
+                    images_completed = 0
+
+                    for image_name, image_findings in self._provider.scan_per_image():
+                        findings = []
+
+                        for report in image_findings:
+                            finding_uid = f"{report.check_metadata.CheckID}-{report.resource_name}-{report.resource_id}"
+
+                            status_enum = (
+                                Status.FAIL if report.status == "FAIL" else Status.PASS
+                            )
+                            if report.muted:
+                                status_enum = Status.MUTED
+
+                            image_sha = getattr(report, "image_sha", "")
+                            resource_uid = (
+                                f"{image_name}:{image_sha}" if image_sha else image_name
+                            )
+
+                            finding = Finding(
+                                auth_method="Registry",
+                                timestamp=datetime.datetime.now(timezone.utc),
+                                account_uid=getattr(self._provider, "registry", None)
+                                or "image",
+                                account_name="Container Registry",
+                                metadata=report.check_metadata,
+                                uid=finding_uid,
+                                status=status_enum,
+                                status_extended=report.status_extended,
+                                muted=report.muted,
+                                resource_uid=resource_uid,
+                                resource_metadata=report.resource,
+                                resource_name=image_name,
+                                resource_details=report.resource_details,
+                                resource_tags={},
+                                region=report.region,
+                                compliance={},
+                                raw=report.resource,
+                            )
+                            findings.append(finding)
+
+                        # Filter the findings by the status
+                        if self._status:
+                            findings = [f for f in findings if f.status in self._status]
+
+                        images_completed += 1
+                        progress = (
+                            images_completed / total_images * 100
+                            if total_images > 0
+                            else 100.0
+                        )
+
+                        yield (progress, findings)
+
+                    # Update progress
+                    self._number_of_checks_completed = 1
+                    self._number_of_checks_to_execute = 1
+
+                    # Calculate duration
+                    end_time = datetime.datetime.now()
+                    self._duration = int((end_time - start_time).total_seconds())
+                    return
+
             for check_name in checks_to_execute:
                 try:
                     # Recover service from check name
                     service = get_service_name_from_check_name(check_name)
                     try:
-                        # Import check module
-                        check_module_path = f"prowler.providers.{self._provider.type}.services.{service}.{check_name}.{check_name}"
-                        lib = import_check(check_module_path)
+                        # Import check module (built-in or entry point) —
+                        # delegates to `_resolve_check_module` so external
+                        # providers registered via entry points are resolved
+                        # correctly (their checks do not live under
+                        # `prowler.providers.{type}.services...`).
+                        lib = _resolve_check_module(
+                            self._provider.type, service, check_name
+                        )
                         # Recover functions from check
                         check_to_execute = getattr(lib, check_name)
                         check = check_to_execute()

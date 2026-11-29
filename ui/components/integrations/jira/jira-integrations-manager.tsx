@@ -4,26 +4,29 @@ import { format } from "date-fns";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
-import {
-  deleteIntegration,
-  testIntegrationConnection,
-  updateIntegration,
-} from "@/actions/integrations";
+import { deleteIntegration, updateIntegration } from "@/actions/integrations";
 import { JiraIcon } from "@/components/icons/services/IconServices";
 import {
   IntegrationActionButtons,
   IntegrationCardHeader,
   IntegrationSkeleton,
 } from "@/components/integrations/shared";
-import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomAlertModal } from "@/components/ui/custom";
-import { DataTablePagination } from "@/components/ui/table/data-table-pagination";
-import { triggerTestConnectionWithDelay } from "@/lib/integrations/test-connection-helper";
+import {
+  Button,
+  useToast,
+  Card,
+  CardContent,
+  CardHeader,
+} from "@/components/shadcn";
+import { Modal } from "@/components/shadcn/modal";
+import { DataTablePagination } from "@/components/shadcn/table/data-table-pagination";
+import {
+  executeIntegrationConnectionTest,
+  triggerTestConnectionWithDelay,
+} from "@/lib/integrations/test-connection-helper";
 import { MetaDataProps } from "@/types";
 import { IntegrationProps } from "@/types/integrations";
 
-import { Card, CardContent, CardHeader } from "../../shadcn";
 import { JiraIntegrationForm } from "./jira-integration-form";
 
 interface JiraIntegrationsManagerProps {
@@ -78,7 +81,7 @@ export const JiraIntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -94,7 +97,7 @@ export const JiraIntegrationsManager = ({
   const handleTestConnection = async (id: string) => {
     setIsTesting(id);
     try {
-      const result = await testIntegrationConnection(id);
+      const result = await executeIntegrationConnectionTest(id);
 
       if (result.success) {
         toast({
@@ -109,7 +112,7 @@ export const JiraIntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -160,7 +163,7 @@ export const JiraIntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -209,8 +212,8 @@ export const JiraIntegrationsManager = ({
 
   return (
     <>
-      <CustomAlertModal
-        isOpen={isDeleteOpen}
+      <Modal
+        open={isDeleteOpen}
         onOpenChange={setIsDeleteOpen}
         title="Delete Jira Integration"
         description="This action cannot be undone. This will permanently delete your Jira integration."
@@ -243,10 +246,10 @@ export const JiraIntegrationsManager = ({
             {isDeleting ? "Deleting..." : "Delete"}
           </Button>
         </div>
-      </CustomAlertModal>
+      </Modal>
 
-      <CustomAlertModal
-        isOpen={isModalOpen}
+      <Modal
+        open={isModalOpen}
         onOpenChange={setIsModalOpen}
         title={
           editingIntegration
@@ -259,7 +262,7 @@ export const JiraIntegrationsManager = ({
           onSuccess={handleFormSuccess}
           onCancel={handleModalClose}
         />
-      </CustomAlertModal>
+      </Modal>
 
       <div className="flex flex-col gap-6">
         {/* Header with Add Button */}

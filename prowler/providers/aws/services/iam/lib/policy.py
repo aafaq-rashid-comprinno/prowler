@@ -21,6 +21,60 @@ def _get_patterns_from_standard_value(value):
     return patterns
 
 
+def iam_pattern_matches(pattern: str, value: str) -> bool:
+    """Whether an IAM wildcard pattern from a policy document names a given value.
+
+    IAM honours exactly two metacharacters, ``*`` for any run of characters and ``?`` for exactly
+    one; every other character is literal, ``[seq]`` character classes included. Matching is
+    case-insensitive, as IAM matches action names.
+
+    Args:
+        pattern: A value taken from a policy document -- an Action's service or operation, a
+            Resource ARN field, a condition value. Surrounding whitespace is stripped, which IAM
+            tolerates.
+        value: The concrete string to test the pattern against.
+
+    Returns:
+        True when IAM would consider the pattern to name that value.
+
+    MATCHED WITH A TWO-POINTER SCAN RATHER THAN A TRANSLATED REGEX.
+    Building ``.*`` for every ``*`` and calling ``re``, which is what this file's callers previously
+    did, backtracks catastrophically on input the ACCOUNT controls: against the 17-character
+    ``bedrock-agentcore``, a pattern of N stars, a literal absent from the value, then N more stars
+    took 0.7 ms at N=6, 62 ms at N=10 and 2287 ms at N=14 -- a 31-character policy value, where a
+    managed policy document allows 6144. Cost rises with the number of quantifiers, which is the
+    account's side of the input, so a short value does not bound it. A hang raises nothing, so the
+    bare ``except Exception`` in ``prowler/lib/check/check.py`` cannot catch it and every finding for
+    the account is discarded in silence. This scan is O(len(pattern) x len(value)) with no
+    backtracking path at all: 0.006 ms on that same 31-character pattern, 0.214 ms at 4003.
+    """
+    # Normalised here rather than inside the scan, so the scan stays identical to the one already
+    # under review. IAM tolerates surrounding whitespace and matches case-insensitively, both of
+    # which the regex form this replaced provided through .strip() and re.IGNORECASE.
+    pattern = pattern.strip().lower()
+    action = value.lower()
+
+    p = a = 0
+    star = resume = -1
+    while a < len(action):
+        if p < len(pattern) and pattern[p] in ("?", action[a]):
+            p += 1
+            a += 1
+        elif p < len(pattern) and pattern[p] == "*":
+            star = p
+            resume = a
+            p += 1
+        elif star >= 0:
+            # Backtrack to the most recent star and let it absorb one more character. Only ever
+            # one star is reconsidered, which is what bounds this at a product rather than a power.
+            resume += 1
+            a = resume
+            p = star + 1
+        else:
+            return False
+    return all(char == "*" for char in pattern[p:])
+
+
 def get_effective_actions(policy: dict) -> set[str]:
     """
     Calculates the set of effectively allowed IAM actions from a policy document.
@@ -380,6 +434,56 @@ def is_condition_restricting_from_private_ip(condition_statement: dict) -> bool:
     return is_from_private_ip
 
 
+def is_condition_restricting_to_trusted_ips(
+    condition_statement: dict, trusted_ips: list = None
+) -> bool:
+    """Check if the policy condition restricts access to trusted IP addresses.
+
+    Keyword arguments:
+    condition_statement -- The policy condition to check. For example:
+        {
+            "IpAddress": {
+                "aws:SourceIp": "X.X.X.X"
+            }
+        }
+    trusted_ips -- A list of trusted IP addresses or CIDR ranges.
+    """
+    if not trusted_ips:
+        return False
+
+    try:
+        CONDITION_OPERATOR = "IpAddress"
+        CONDITION_KEY = "aws:sourceip"
+
+        if condition_statement.get(CONDITION_OPERATOR, {}):
+            condition_statement[CONDITION_OPERATOR] = {
+                k.lower(): v for k, v in condition_statement[CONDITION_OPERATOR].items()
+            }
+
+            if condition_statement[CONDITION_OPERATOR].get(CONDITION_KEY, ""):
+                if not isinstance(
+                    condition_statement[CONDITION_OPERATOR][CONDITION_KEY], list
+                ):
+                    condition_statement[CONDITION_OPERATOR][CONDITION_KEY] = [
+                        condition_statement[CONDITION_OPERATOR][CONDITION_KEY]
+                    ]
+
+                trusted_ips_set = {ip.lower() for ip in trusted_ips}
+                for ip in condition_statement[CONDITION_OPERATOR][CONDITION_KEY]:
+                    if ip == "*" or ip == "0.0.0.0/0":
+                        return False
+                    if ip not in trusted_ips_set:
+                        return False
+                return True
+
+    except Exception as error:
+        logger.error(
+            f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+        )
+
+    return False
+
+
 # TODO: Add logic for deny statements
 def is_policy_public(
     policy: dict,
@@ -387,6 +491,8 @@ def is_policy_public(
     is_cross_account_allowed=True,
     not_allowed_actions: list = [],
     check_cross_service_confused_deputy=False,
+    trusted_account_ids: list = None,
+    trusted_ips: list = None,
 ) -> bool:
     """
     Check if the policy allows public access to the resource.
@@ -397,10 +503,20 @@ def is_policy_public(
         is_cross_account_allowed (bool): If the policy can allow cross-account access, default: True (https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html#cross-service-confused-deputy-prevention)
         not_allowed_actions (list): List of actions that are not allowed, default: []. If not_allowed_actions is empty, the function will not consider the actions in the policy.
         check_cross_service_confused_deputy (bool): If the policy is checked for cross-service confused deputy, default: False
+        trusted_account_ids (list): A list of trusted accound ids to reduce false positives on cross-account checks
+        trusted_ips (list): A list of trusted IP addresses or CIDR ranges to reduce false positives on IP-based checks
     Returns:
         bool: True if the policy allows public access, False otherwise
     """
     is_public = False
+
+    if trusted_account_ids is None:
+        trusted_account_ids = []
+
+    trusted_accounts = set(trusted_account_ids)
+    if source_account:
+        trusted_accounts.add(source_account)
+
     if policy:
         for statement in policy.get("Statement", []):
             # Only check allow statements
@@ -414,13 +530,19 @@ def is_policy_public(
                         isinstance(principal.get("AWS"), str)
                         and source_account
                         and not is_cross_account_allowed
-                        and source_account not in principal.get("AWS", "")
+                        and not any(
+                            trusted_account in principal.get("AWS", "")
+                            for trusted_account in trusted_accounts
+                        )
                     ) or (
                         isinstance(principal.get("AWS"), list)
                         and source_account
                         and not is_cross_account_allowed
-                        and not any(
-                            source_account in principal_aws
+                        and not all(
+                            any(
+                                trusted_account in principal_aws
+                                for trusted_account in trusted_accounts
+                            )
                             for principal_aws in principal["AWS"]
                         )
                     ):
@@ -495,10 +617,85 @@ def is_policy_public(
                         and not is_condition_restricting_from_private_ip(
                             statement.get("Condition", {})
                         )
+                        and not is_condition_restricting_to_trusted_ips(
+                            statement.get("Condition", {}),
+                            trusted_ips,
+                        )
                     )
                     if is_public:
                         break
     return is_public
+
+
+def condition_value_matches_any_account(
+    condition_operator: str, condition_key: str, condition_value
+) -> bool:
+    """
+    Check if a condition value uses wildcards that match requests from any AWS account.
+
+    Only StringLike, ArnLike and ArnEquals evaluate "*" and "?" as wildcards, so values
+    under other operators are always literal. A wildcard value matches any AWS account when:
+    - It is made only of wildcards, e.g. "*", whatever the condition key.
+    - The key holds an account, organization ID, VPC or VPC endpoint ID and the value has a
+      wildcard, e.g. "aws:SourceAccount": "1234*".
+    - The key holds an organization path whose organization ID is not literal,
+      e.g. "aws:PrincipalOrgPaths": "o-*/r-ab12/*".
+    - The key holds an ARN with a wildcard in its account field, e.g.
+      "arn:aws:iam::*:role/admin". ARNs without an account field, such as S3 buckets, match
+      any account when the resource name has a wildcard, e.g. "arn:aws:s3:::*".
+
+    Args:
+        condition_operator (str): The IAM condition operator, e.g. "StringLike"
+        condition_key (str): The lowercase condition key, e.g. "aws:sourceaccount"
+        condition_value: The condition value to check
+
+    Returns:
+        bool: True if the value matches requests from any AWS account, False otherwise
+    """
+    if condition_operator not in ("StringLike", "ArnLike", "ArnEquals"):
+        return False
+    # An empty value matches nothing, so it never matches any account
+    if not isinstance(condition_value, str) or not condition_value:
+        return False
+
+    def has_wildcard(value: str) -> bool:
+        return "*" in value or "?" in value
+
+    if not condition_value.strip("*?"):
+        return True
+
+    if condition_key in (
+        "aws:sourceaccount",
+        "aws:sourceowner",
+        "aws:principalaccount",
+        "aws:resourceaccount",
+        "kms:calleraccount",
+        "s3:resourceaccount",
+        "aws:principalorgid",
+        "aws:sourceorgid",
+        "aws:sourcevpc",
+        "aws:sourcevpce",
+    ):
+        return has_wildcard(condition_value)
+
+    if condition_key in ("aws:principalorgpaths", "aws:sourceorgpaths"):
+        # The organization ID must be literal; wildcards only make sense below it
+        return has_wildcard(condition_value) and not re.match(
+            r"o-[a-z0-9]{10,32}/", condition_value
+        )
+
+    if condition_key in ("aws:sourcearn", "aws:principalarn"):
+        arn_parts = condition_value.split(":", 5)
+        if len(arn_parts) < 6:
+            # A wildcard before the account field can stand for the rest of the ARN
+            return has_wildcard(condition_value)
+        account, resource = arn_parts[4], arn_parts[5]
+        if account:
+            return has_wildcard(account)
+        # Without an account field the resource name, e.g. an S3 bucket, is what is restricted
+        return has_wildcard(resource.split("/", 1)[0])
+
+    return False
 
 
 def is_condition_block_restrictive(
@@ -545,6 +742,11 @@ def is_condition_block_restrictive(
             "aws:sourceorgpaths",
             "aws:userid",
             "aws:username",
+            "aws:calledvia",
+            "aws:calledviafirst",
+            "aws:calledvialast",
+            "kms:calleraccount",
+            "kms:viaservice",
             "s3:resourceaccount",
             "lambda:eventsourcetoken",  # For Alexa Home functions, a token that the invoker must supply.
         ],
@@ -563,6 +765,11 @@ def is_condition_block_restrictive(
             "aws:sourceorgpaths",
             "aws:userid",
             "aws:username",
+            "aws:calledvia",
+            "aws:calledviafirst",
+            "aws:calledvialast",
+            "kms:calleraccount",
+            "kms:viaservice",
             "s3:resourceaccount",
             "lambda:eventsourcetoken",
         ],
@@ -585,10 +792,19 @@ def is_condition_block_restrictive(
                         condition_statement[condition_operator][value],
                         list,
                     ):
-                        is_condition_key_restrictive = True
+                        # a wildcard that matches any AWS account does not restrict access
+                        is_condition_key_restrictive = not any(
+                            condition_value_matches_any_account(
+                                condition_operator, value, item
+                            )
+                            for item in condition_statement[condition_operator][value]
+                        )
                         # if cross account is not allowed check for each condition block looking for accounts
                         # different than default
-                        if not is_cross_account_allowed:
+                        if (
+                            is_condition_key_restrictive
+                            and not is_cross_account_allowed
+                        ):
                             # if there is an arn/account without the source account -> we do not consider it safe
                             # here by default we assume is true and look for false entries
                             for item in condition_statement[condition_operator][value]:
@@ -628,7 +844,14 @@ def is_condition_block_restrictive(
                         condition_statement[condition_operator][value],
                         str,
                     ):
-                        if "aws:sourcevpc" == value or "aws:sourcevpce" == value:
+                        if condition_value_matches_any_account(
+                            condition_operator,
+                            value,
+                            condition_statement[condition_operator][value],
+                        ):
+                            # a wildcard that matches any AWS account does not restrict access
+                            pass
+                        elif "aws:sourcevpc" == value or "aws:sourcevpce" == value:
                             is_condition_valid = True
                         else:
                             if is_cross_account_allowed:
@@ -679,46 +902,45 @@ def is_condition_block_restrictive_organization(
     """
     is_condition_valid = False
 
+    # ForAnyValue is false when the key is absent, so it still excludes principals outside any
+    # organization. ForAllValues is true on an absent key and is deliberately not accepted.
+    valid_condition_operators = (
+        "StringEquals",
+        "StringLike",
+        "ForAnyValue:StringEquals",
+        "ForAnyValue:StringLike",
+    )
     # The conditions must be defined in lowercase since the context key names are not case-sensitive.
     # For example, including the aws:PrincipalOrgID context key is equivalent to testing for AWS:PrincipalOrgID
     # https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition.html
-    valid_condition_options = {
-        "StringEquals": [
-            "aws:principalorgid",
-        ],
-        "StringLike": [
-            "aws:principalorgid",
-        ],
-    }
+    valid_condition_keys = ("aws:principalorgid", "aws:principalorgpaths")
 
-    for condition_operator, condition_operator_key in valid_condition_options.items():
+    def names_one_organization(key: str, value, condition_operator: str) -> bool:
+        if not isinstance(value, str):
+            return False
+        if key == "aws:principalorgpaths":
+            # The organization ID must be literal; wildcards only make sense below it
+            return bool(re.match(r"o-[a-z0-9]{10,32}/", value))
+        if "*" in value:
+            return False
+        # "?" is a wildcard only for StringLike; StringEquals compares it literally
+        return not (condition_operator.endswith("StringLike") and "?" in value)
+
+    for condition_operator in valid_condition_operators:
         if condition_operator in condition_statement:
-            for value in condition_operator_key:
-                # We need to transform the condition_statement into lowercase
-                condition_statement[condition_operator] = {
-                    k.lower(): v
-                    for k, v in condition_statement[condition_operator].items()
-                }
-
-                if value in condition_statement[condition_operator]:
-                    # values are a list
-                    if isinstance(
-                        condition_statement[condition_operator][value],
-                        list,
+            # We need to transform the condition_statement into lowercase
+            condition_statement[condition_operator] = {
+                k.lower(): v for k, v in condition_statement[condition_operator].items()
+            }
+            for key in valid_condition_keys:
+                if key in condition_statement[condition_operator]:
+                    values = condition_statement[condition_operator][key]
+                    values = values if isinstance(values, list) else [values]
+                    if values and all(
+                        names_one_organization(key, value, condition_operator)
+                        for value in values
                     ):
                         is_condition_valid = True
-                        for item in condition_statement[condition_operator][value]:
-                            if item == "*":
-                                is_condition_valid = False
-                                break
-
-                    # value is a string
-                    elif isinstance(
-                        condition_statement[condition_operator][value],
-                        str,
-                    ):
-                        if "*" not in condition_statement[condition_operator][value]:
-                            is_condition_valid = True
 
     return is_condition_valid
 
@@ -764,8 +986,14 @@ def is_condition_block_restrictive_sns_endpoint(
                 }
 
                 if value in condition_statement[condition_operator]:
-                    if pattern.fullmatch(
-                        condition_statement[condition_operator][value]
+                    endpoints = condition_statement[condition_operator][value]
+                    endpoints = (
+                        endpoints if isinstance(endpoints, list) else [endpoints]
+                    )
+                    # A request can match any of the listed endpoint values.
+                    if endpoints and all(
+                        isinstance(endpoint, str) and pattern.fullmatch(endpoint)
+                        for endpoint in endpoints
                     ):
                         is_condition_valid = True
 
@@ -910,6 +1138,93 @@ def is_codebuild_using_allowed_github_org(
             f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
         )
         return False, None
+
+
+def policy_allows_marketplace_subscribe_on_all_resources(
+    policy_document: dict,
+) -> bool:
+    """Check if a policy document can allow aws-marketplace:Subscribe on Resource:*.
+
+    Inspects statements with Resource ``*`` for Allow effects that grant
+    ``aws-marketplace:Subscribe`` via ``Action`` or ``NotAction`` (wildcard
+    patterns expanded through ``expand_actions``). Unconditional Deny
+    statements on Resource ``*`` (via either ``Action`` or ``NotAction``)
+    covering the same action take precedence. Conditional Deny statements
+    are not treated as global cancellation because the condition scope is
+    request-dependent and is not evaluated here. Conditional Allow
+    statements are still treated as potentially allowing access on
+    ``Resource:*``, since the wildcard scope remains risky even when
+    gated by a condition.
+
+    Args:
+        policy_document: The IAM policy document to analyse.
+
+    Returns:
+        True if the policy can allow aws-marketplace:Subscribe on all
+        resources, False otherwise.
+    """
+    if not policy_document or "Statement" not in policy_document:
+        return False
+
+    target_actions = set(
+        expand_actions(
+            "aws-marketplace:Subscribe",
+            InvalidActionHandling.REMOVE,
+        )
+    )
+    if not target_actions:
+        target_actions = {"aws-marketplace:Subscribe"}
+
+    statements = policy_document.get("Statement", [])
+    if not isinstance(statements, list):
+        statements = [statements]
+
+    allowed_on_all = set()
+    denied_on_all = set()
+    all_aws_actions = None
+
+    for statement in statements:
+        effect = statement.get("Effect", "")
+        if not isinstance(effect, str):
+            continue
+        effect_lower = effect.strip().lower()
+        if effect_lower not in ("allow", "deny"):
+            continue
+
+        resources = statement.get("Resource", [])
+        if isinstance(resources, str):
+            resources = [resources]
+        if "*" not in resources:
+            continue
+
+        if effect_lower == "deny" and "Condition" in statement:
+            continue
+
+        statement_actions = set()
+        action_patterns = _get_patterns_from_standard_value(statement.get("Action"))
+        for pattern in action_patterns:
+            statement_actions.update(
+                expand_actions(pattern, InvalidActionHandling.REMOVE)
+            )
+
+        not_action_patterns = _get_patterns_from_standard_value(
+            statement.get("NotAction")
+        )
+        if not_action_patterns:
+            if all_aws_actions is None:
+                all_aws_actions = set(expand_actions("*", InvalidActionHandling.REMOVE))
+            exclusions = set()
+            for pattern in not_action_patterns:
+                exclusions.update(expand_actions(pattern, InvalidActionHandling.REMOVE))
+            statement_actions.update(all_aws_actions.difference(exclusions))
+
+        if effect_lower == "allow":
+            allowed_on_all.update(statement_actions)
+        else:
+            denied_on_all.update(statement_actions)
+
+    effective = allowed_on_all.difference(denied_on_all)
+    return bool(target_actions & effective)
 
 
 def has_codebuild_trusted_principal(trust_policy: dict) -> bool:

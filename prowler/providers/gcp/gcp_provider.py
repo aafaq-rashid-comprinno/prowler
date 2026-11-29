@@ -6,6 +6,7 @@ import sys
 from colorama import Fore, Style
 from google.auth import default, impersonated_credentials, load_credentials_from_dict
 from google.auth.transport.requests import Request
+from google.oauth2 import service_account as google_service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient import discovery
 from googleapiclient.errors import HttpError
@@ -21,6 +22,8 @@ from prowler.providers.common.models import Audit_Metadata, Connection
 from prowler.providers.common.provider import Provider
 from prowler.providers.gcp.config import DEFAULT_RETRY_ATTEMPTS
 from prowler.providers.gcp.exceptions.exceptions import (
+    GCPBaseException,
+    GCPGetOrganizationProjectsError,
     GCPInvalidProviderIdError,
     GCPLoadADCFromDictError,
     GCPLoadServiceAccountKeyFromDictError,
@@ -31,6 +34,15 @@ from prowler.providers.gcp.exceptions.exceptions import (
 )
 from prowler.providers.gcp.lib.mutelist.mutelist import GCPMutelist
 from prowler.providers.gcp.models import GCPIdentityInfo, GCPOrganization, GCPProject
+
+# Google's OAuth 2.0 token endpoints. Service account keys carry their own
+# token_uri, and google-auth POSTs a signed assertion there on every refresh.
+GCP_SERVICE_ACCOUNT_TOKEN_URIS = frozenset(
+    {
+        "https://oauth2.googleapis.com/token",
+        "https://accounts.google.com/o/oauth2/token",
+    }
+)
 
 
 class GcpProvider(Provider):
@@ -59,6 +71,7 @@ class GcpProvider(Provider):
     """
 
     _type: str = "gcp"
+    sdk_only: bool = False
     _session: Credentials
     _project_ids: list
     _excluded_project_ids: list
@@ -392,15 +405,18 @@ class GcpProvider(Provider):
                         file=__file__, original_exception=error
                     )
 
-            if service_account_key:
+            if service_account_key is not None:
                 logger.info(
                     "GCP provider: Setting credentials from service account key..."
                 )
                 try:
-                    credentials, default_project_id = load_credentials_from_dict(
-                        service_account_key, scopes=scopes
+                    GcpProvider.validate_service_account_key(service_account_key)
+                    credentials = (
+                        google_service_account.Credentials.from_service_account_info(
+                            service_account_key, scopes=scopes
+                        )
                     )
-                    return credentials, default_project_id
+                    return credentials, service_account_key.get("project_id")
                 except Exception as error:
                     logger.critical(
                         f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
@@ -621,19 +637,18 @@ class GcpProvider(Provider):
             credentials_file: str
 
         Returns:
-            dict[str, GCPProject]
-
-        Usage:
-            >>> GcpProvider.get_projects(credentials=credentials, organization_id=organization_id)
+            dict of project_id and GCPProject object
         """
+        projects = {}
         try:
-            projects = {}
-
             if organization_id:
                 try:
                     # Initialize Cloud Asset Inventory API for recursive project retrieval
                     asset_service = discovery.build(
-                        "cloudasset", "v1", credentials=credentials
+                        "cloudasset",
+                        "v1",
+                        credentials=credentials,
+                        num_retries=DEFAULT_RETRY_ATTEMPTS,
                     )
                     # Set the scope to the specified organization and filter for projects
                     scope = f"organizations/{organization_id}"
@@ -644,7 +659,7 @@ class GcpProvider(Provider):
                     )
 
                     while request is not None:
-                        response = request.execute()
+                        response = request.execute(num_retries=DEFAULT_RETRY_ATTEMPTS)
 
                         for asset in response.get("assets", []):
                             # Extract labels and other project details
@@ -689,13 +704,25 @@ class GcpProvider(Provider):
                         )
                 except HttpError as http_error:
                     if "Cloud Asset API has not been used" in str(http_error):
-                        logger.error(
-                            f"Projects cannot be retrieved from the Organization since Cloud Asset API has not been used before or it is disabled [{http_error.__traceback__.tb_lineno}]. Enable it by visiting https://console.developers.google.com/apis/api/cloudasset.googleapis.com/ then retry."
+                        message = (
+                            "Projects cannot be retrieved from the Organization since the Cloud Asset API "
+                            "has not been used before or it is disabled. Enable it by visiting "
+                            "https://console.developers.google.com/apis/api/cloudasset.googleapis.com/ then retry."
                         )
                     else:
-                        logger.error(
-                            f"{http_error.__class__.__name__}[{http_error.__traceback__.tb_lineno}]: {http_error}"
+                        message = (
+                            f"Cloud Asset API call failed while listing projects under organization "
+                            f"'{organization_id}': {http_error}. Ensure the credentials' principal has "
+                            "'roles/cloudasset.viewer' bound at the organization level."
                         )
+                    logger.critical(
+                        f"{http_error.__class__.__name__}[{http_error.__traceback__.tb_lineno}]: {message}"
+                    )
+                    raise GCPGetOrganizationProjectsError(
+                        file=__file__,
+                        original_exception=http_error,
+                        message=message,
+                    )
             else:
                 try:
                     # Initialize Cloud Resource Manager API for simple project listing
@@ -782,8 +809,10 @@ class GcpProvider(Provider):
                             labels={},
                             lifecycle_state="ACTIVE",
                         )
-                # If no projects were able to be accessed via API, add them manually from the credentials file
-                elif credentials_file:
+                # If no projects were able to be accessed via API, add them manually from the credentials file.
+                # Skip this fallback when an organization scan was explicitly requested: silently
+                # downgrading scope to the service account's home project hides permission errors.
+                elif credentials_file and not organization_id:
                     with open(credentials_file, "r", encoding="utf-8") as file:
                         project_id = json.load(file)["project_id"]
                         # Handle empty or null project names
@@ -799,12 +828,13 @@ class GcpProvider(Provider):
                             labels={},
                             lifecycle_state="ACTIVE",
                         )
+        except GCPBaseException as gcp_error:
+            raise gcp_error
         except Exception as error:
             logger.critical(
                 f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
-        finally:
-            return projects
+        return projects
 
     def update_projects_with_organizations(self):
         """
@@ -873,6 +903,40 @@ class GcpProvider(Provider):
                 project_to_match,
             )
         ) or input_project == project_to_match
+
+    @staticmethod
+    def validate_service_account_key(service_account_key: dict) -> None:
+        """
+        Validate that a service account key is safe to hand to google-auth.
+
+        Other credential types (e.g. external_account) make google-auth read
+        local files or fetch arbitrary URLs during token refresh, and a
+        service_account key with a custom token_uri makes it POST to any URL.
+
+        Args:
+            service_account_key: dict -> The service account key to validate
+
+        Raises:
+            ValueError if the key is not a service_account key or its token_uri
+            is not one of Google's token endpoints
+
+        Usage:
+            >>> GcpProvider.validate_service_account_key(service_account_key)
+        """
+        if (
+            not isinstance(service_account_key, dict)
+            or service_account_key.get("type") != "service_account"
+        ):
+            raise ValueError("The provided key is not a valid service_account key.")
+        token_uri = service_account_key.get("token_uri")
+        if (
+            not isinstance(token_uri, str)
+            or token_uri not in GCP_SERVICE_ACCOUNT_TOKEN_URIS
+        ):
+            raise ValueError(
+                "The service_account key token_uri must be one of: "
+                + ", ".join(sorted(GCP_SERVICE_ACCOUNT_TOKEN_URIS))
+            )
 
     @staticmethod
     def validate_static_arguments(

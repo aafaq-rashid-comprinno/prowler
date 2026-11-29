@@ -326,7 +326,6 @@
         "cloudwatch_changes_to_vpcs_alarm_configured",
         "cloudwatch_log_metric_filter_and_alarm_for_aws_config_configuration_changes_enabled",
         "cloudwatch_log_metric_filter_and_alarm_for_cloudtrail_configuration_changes_enabled",
-        "cloudwatch_log_metric_filter_aws_organizations_changes",
         "cloudwatch_log_metric_filter_for_s3_bucket_policy_changes",
         "cloudwatch_log_metric_filter_policy_changes",
         "cloudwatch_log_metric_filter_security_group_changes"
@@ -596,6 +595,14 @@
       "Checks": [
         "accessanalyzer_enabled",
         "cloudwatch_log_metric_filter_root_usage"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "accessanalyzer_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -1121,7 +1128,8 @@
       "Description": "requirements regarding security updates throughout the entire lifetime of the ICT services or ICT products, or replacement after the end of the support period;",
       "Checks": [
         "elasticbeanstalk_environment_managed_updates_enabled",
-        "opensearch_service_domains_updated_to_the_latest_service_software_version"
+        "opensearch_service_domains_updated_to_the_latest_service_software_version",
+        "elasticbeanstalk_environment_php_platform_updated"
       ],
       "Attributes": [
         {
@@ -1246,7 +1254,8 @@
         "memorydb_cluster_auto_minor_version_upgrades",
         "elasticbeanstalk_environment_managed_updates_enabled",
         "elasticache_redis_cluster_auto_minor_version_upgrades",
-        "glue_development_endpoints_job_bookmark_encryption_enabled"
+        "glue_development_endpoints_job_bookmark_encryption_enabled",
+        "elasticbeanstalk_environment_php_platform_updated"
       ],
       "Attributes": [
         {
@@ -1337,7 +1346,8 @@
         "autoscaling_group_launch_configuration_requires_imdsv2",
         "ec2_instance_account_imdsv2_enabled",
         "ec2_instance_imdsv2_enabled",
-        "ec2_launch_template_imdsv2_required"
+        "ec2_launch_template_imdsv2_required",
+        "ec2_confidential_workload_host_imdsv2_not_enforced"
       ],
       "Attributes": [
         {
@@ -1368,9 +1378,10 @@
       "Id": "6.8.2.a",
       "Description": "consider the functional, logical and physical relationship, including location, between trustworthy systems and services;",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "iam_role_cross_service_confused_deputy_prevention",
-        "vpc_endpoint_services_allowed_principals_trust_boundaries",
-        "vpc_endpoint_connections_trust_boundaries"
+        "vpc_endpoint_connections_trust_boundaries",
+        "vpc_endpoint_services_allowed_principals_trust_boundaries"
       ],
       "Attributes": [
         {
@@ -1510,6 +1521,17 @@
       "Checks": [
         "acm_certificates_with_secure_key_algorithms"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "acm_certificates_with_secure_key_algorithms",
+          "ConfigKey": "insecure_key_algorithms",
+          "Operator": "superset",
+          "Value": [
+            "RSA-1024",
+            "P-192"
+          ]
+        }
+      ],
       "Attributes": [
         {
           "Section": "9 CRYPTOGRAPHY (ARTICLE 21(2), POINT (H), OF DIRECTIVE (EU) 2022/2555)",
@@ -1526,6 +1548,17 @@
         "acm_certificates_transparency_logs_enabled",
         "route53_domains_privacy_protection_enabled",
         "iam_no_expired_server_certificates_stored"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "acm_certificates_with_secure_key_algorithms",
+          "ConfigKey": "insecure_key_algorithms",
+          "Operator": "superset",
+          "Value": [
+            "RSA-1024",
+            "P-192"
+          ]
+        }
       ],
       "Attributes": [
         {
@@ -1644,6 +1677,14 @@
         "efs_access_point_enforce_user_identity",
         "efs_not_publicly_accessible"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "accessanalyzer_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "11 ACCESS CONTROL (ARTICLE 21(2), POINTS (I) AND (J), OF DIRECTIVE (EU) 2022/2555)",
@@ -1674,6 +1715,14 @@
       "Description": "The relevant entities shall provide, modify, remove and document access rights to network and information systems in accordance with the access control policy referred to in point 11.1.",
       "Checks": [
         "accessanalyzer_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "accessanalyzer_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -1724,6 +1773,14 @@
       "Description": "maintain a register of access rights granted;",
       "Checks": [
         "accessanalyzer_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "accessanalyzer_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -1910,6 +1967,9 @@
       "Id": "11.5.4",
       "Description": "The relevant entities shall regularly review the identities for network and information systems and their users and, if no longer needed, deactivate them without delay.",
       "Checks": [
+        "iam_role_access_not_stale_to_bedrock",
+        "iam_user_access_not_stale_to_bedrock",
+        "iam_user_access_not_stale_to_sagemaker",
         "iam_user_accesskey_unused",
         "iam_user_console_access_unused"
       ],

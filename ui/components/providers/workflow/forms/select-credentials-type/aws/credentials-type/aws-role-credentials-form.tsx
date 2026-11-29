@@ -1,15 +1,17 @@
-import { Chip } from "@heroui/chip";
-import { Divider } from "@heroui/divider";
-import { Select, SelectItem } from "@heroui/select";
-import { Switch } from "@heroui/switch";
 import { useEffect, useState } from "react";
 import { Control, UseFormSetValue, useWatch } from "react-hook-form";
 
 import { CredentialsRoleHelper } from "@/components/providers/workflow";
-import { CustomInput } from "@/components/ui/custom";
+import { WizardInputField } from "@/components/providers/workflow/forms/fields";
+import { Checkbox } from "@/components/shadcn/checkbox/checkbox";
+import { Separator } from "@/components/shadcn/separator/separator";
 import { ProviderCredentialFields } from "@/lib/provider-credentials/provider-credential-fields";
+import { isCloud } from "@/lib/shared/env";
 import { AWSCredentialsRole } from "@/types";
 import { IntegrationType } from "@/types/integrations";
+
+import { AwsRoleCredentialsSource } from "./aws-role-credentials-source";
+import { AwsRoleOptionalFields } from "./aws-role-optional-fields";
 
 export const AWSRoleCredentialsForm = ({
   control,
@@ -30,7 +32,7 @@ export const AWSRoleCredentialsForm = ({
   type?: "providers" | "integrations";
   integrationType?: IntegrationType;
 }) => {
-  const isCloudEnv = process.env.NEXT_PUBLIC_IS_CLOUD_ENV === "true";
+  const isCloudEnv = isCloud();
   const defaultCredentialsType = isCloudEnv
     ? "aws-sdk-default"
     : "access-secret-key";
@@ -67,108 +69,36 @@ export const AWSRoleCredentialsForm = ({
     <>
       <div className="flex flex-col">
         {type === "providers" && (
-          <div className="text-md text-default-foreground leading-9 font-bold">
+          <div className="text-md text-text-neutral-primary leading-9 font-bold">
             Connect assuming IAM Role
           </div>
         )}
       </div>
 
-      <span className="text-default-500 text-xs font-bold">
-        Specify which AWS credentials to use
-      </span>
-
-      <Select
-        name={ProviderCredentialFields.CREDENTIALS_TYPE}
-        label="Authentication Method"
-        placeholder="Select credentials type"
-        selectedKeys={[credentialsType || defaultCredentialsType]}
-        className="mb-4"
-        variant="bordered"
-        onSelectionChange={(keys) =>
-          setValue(
-            ProviderCredentialFields.CREDENTIALS_TYPE,
-            Array.from(keys)[0] as "aws-sdk-default" | "access-secret-key",
-          )
-        }
-      >
-        <SelectItem
-          key="aws-sdk-default"
-          textValue={
-            isCloudEnv
-              ? "Prowler Cloud will assume your IAM role"
-              : "AWS SDK Default"
-          }
-        >
-          <div className="flex w-full items-center justify-between">
-            <span>
-              {isCloudEnv
-                ? "Prowler Cloud will assume your IAM role"
-                : "AWS SDK Default"}
-            </span>
-            {isCloudEnv && (
-              <Chip size="sm" variant="flat" color="success" className="ml-2">
-                Recommended
-              </Chip>
-            )}
-          </div>
-        </SelectItem>
-        <SelectItem key="access-secret-key" textValue="Access & Secret Key">
-          <div className="flex w-full items-center justify-between">
-            <span>Access & Secret Key</span>
-          </div>
-        </SelectItem>
-      </Select>
-
-      {credentialsType === "access-secret-key" && (
-        <>
-          <CustomInput
-            control={control}
-            name={ProviderCredentialFields.AWS_ACCESS_KEY_ID}
-            type="password"
-            label="AWS Access Key ID"
-            labelPlacement="inside"
-            placeholder="Enter the AWS Access Key ID"
-            variant="bordered"
-            isRequired
-          />
-          <CustomInput
-            control={control}
-            name={ProviderCredentialFields.AWS_SECRET_ACCESS_KEY}
-            type="password"
-            label="AWS Secret Access Key"
-            labelPlacement="inside"
-            placeholder="Enter the AWS Secret Access Key"
-            variant="bordered"
-            isRequired
-          />
-          <CustomInput
-            control={control}
-            name={ProviderCredentialFields.AWS_SESSION_TOKEN}
-            type="password"
-            label="AWS Session Token (optional)"
-            labelPlacement="inside"
-            placeholder="Enter the AWS Session Token"
-            variant="bordered"
-            isRequired={false}
-          />
-        </>
-      )}
-      <Divider className="" />
+      <AwsRoleCredentialsSource
+        control={control}
+        setValue={setValue}
+        credentialsType={credentialsType || defaultCredentialsType}
+        isCloudEnv={isCloudEnv}
+      />
+      <Separator />
 
       {type === "providers" ? (
-        <span className="text-default-500 text-xs font-bold">Assume Role</span>
+        <span className="text-text-neutral-tertiary text-xs font-bold">
+          Assume Role
+        </span>
       ) : (
         <div className="flex items-center justify-between">
-          <span className="text-default-500 text-xs font-bold">
+          <span className="text-text-neutral-tertiary text-xs font-bold">
             {isCloudEnv && credentialsType === "aws-sdk-default"
               ? "Adding a role is required"
               : "Optionally add a role"}
           </span>
-          <Switch
-            size="sm"
-            isSelected={showRoleSection}
-            onValueChange={setShowOptionalRole}
-            isDisabled={isCloudEnv && credentialsType === "aws-sdk-default"}
+          <Checkbox
+            checked={showRoleSection}
+            onCheckedChange={(checked) => setShowOptionalRole(Boolean(checked))}
+            disabled={isCloudEnv && credentialsType === "aws-sdk-default"}
+            aria-label="Optionally add a role"
           />
         </div>
       )}
@@ -181,9 +111,9 @@ export const AWSRoleCredentialsForm = ({
             integrationType={integrationType}
           />
 
-          <Divider />
+          <Separator />
 
-          <CustomInput
+          <WizardInputField
             control={control}
             name={ProviderCredentialFields.ROLE_ARN}
             type="text"
@@ -193,7 +123,7 @@ export const AWSRoleCredentialsForm = ({
             variant="bordered"
             isRequired={showRoleSection}
           />
-          <CustomInput
+          <WizardInputField
             control={control}
             name={ProviderCredentialFields.EXTERNAL_ID}
             type="text"
@@ -206,29 +136,7 @@ export const AWSRoleCredentialsForm = ({
             isRequired
           />
 
-          <span className="text-default-500 text-xs">Optional fields</span>
-          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-            <CustomInput
-              control={control}
-              name={ProviderCredentialFields.ROLE_SESSION_NAME}
-              type="text"
-              label="Role session name"
-              labelPlacement="inside"
-              placeholder="Enter the role session name"
-              variant="bordered"
-              isRequired={false}
-            />
-            <CustomInput
-              control={control}
-              name={ProviderCredentialFields.SESSION_DURATION}
-              type="number"
-              label="Session duration (seconds)"
-              labelPlacement="inside"
-              placeholder="Enter the session duration (default: 3600 seconds)"
-              variant="bordered"
-              isRequired={false}
-            />
-          </div>
+          <AwsRoleOptionalFields control={control} />
         </>
       )}
     </>

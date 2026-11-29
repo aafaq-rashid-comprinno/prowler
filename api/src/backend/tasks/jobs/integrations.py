@@ -1,26 +1,42 @@
 import os
+import time
+from datetime import UTC, datetime
 from glob import glob
-
-from celery.utils.log import get_task_logger
-from config.django.base import DJANGO_FINDINGS_BATCH_SIZE
-from tasks.utils import batched
+from urllib.parse import quote
 
 from api.db_router import READ_REPLICA_ALIAS, MainRouter
-from api.db_utils import rls_transaction
+from api.db_utils import REPLICA_MAX_ATTEMPTS, REPLICA_RETRY_BASE_DELAY, rls_transaction
 from api.models import Finding, Integration, Provider
-from api.utils import initialize_prowler_integration, initialize_prowler_provider
+from api.rls import Tenant
+from api.utils import (
+    declared_provider_secret,
+    initialize_prowler_integration,
+    initialize_prowler_provider,
+)
+from celery.utils.log import get_task_logger
+from config.django.base import DJANGO_FINDINGS_BATCH_SIZE
+from django.conf import settings
+from django.db import OperationalError
 from prowler.lib.outputs.asff.asff import ASFF
 from prowler.lib.outputs.compliance.generic.generic import GenericCompliance
 from prowler.lib.outputs.csv.csv import CSV
 from prowler.lib.outputs.finding import Finding as FindingOutput
 from prowler.lib.outputs.html.html import HTML
+from prowler.lib.outputs.jira.exceptions.exceptions import JiraBaseException
+from prowler.lib.outputs.jira.jira import Jira
 from prowler.lib.outputs.ocsf.ocsf import OCSF
 from prowler.providers.aws.aws_provider import AwsProvider
 from prowler.providers.aws.lib.s3.s3 import S3
+from prowler.providers.aws.lib.security_hub.exceptions.exceptions import (
+    SecurityHubNoEnabledRegionsError,
+)
 from prowler.providers.aws.lib.security_hub.security_hub import SecurityHub
 from prowler.providers.common.models import Connection
+from tasks.utils import batched
 
 logger = get_task_logger(__name__)
+
+JIRA_GENERIC_SEND_ERROR = "Failed to create Jira issue."
 
 
 def get_s3_client_from_integration(
@@ -186,7 +202,7 @@ def get_security_hub_client_from_integration(
                 is_connected=False, error="No provider associated with this integration"
             )
         provider_uid = provider_relationship.provider.uid
-        provider_secret = provider_relationship.provider.secret.secret
+        provider_secret = declared_provider_secret(provider_relationship.provider)
 
     credentials = (
         integration.credentials if integration.credentials else provider_secret
@@ -207,8 +223,10 @@ def get_security_hub_client_from_integration(
         for region in set(all_security_hub_regions):
             regions_status[region] = region in connection.enabled_regions
 
-        # Save regions information in the integration configuration
+        # Persist the successful connection check and regions information
         with rls_transaction(tenant_id, using=MainRouter.default_db):
+            integration.connected = True
+            integration.connection_last_checked_at = datetime.now(tz=UTC)
             integration.configuration["regions"] = regions_status
             integration.save()
 
@@ -222,8 +240,9 @@ def get_security_hub_client_from_integration(
         )
         return True, security_hub
     else:
-        # Reset regions information if connection fails
+        # Reset regions information if connection fails and integration is not connected
         with rls_transaction(tenant_id, using=MainRouter.default_db):
+            integration.connected = False
             integration.configuration["regions"] = {}
             integration.save()
 
@@ -287,93 +306,152 @@ def upload_security_hub_integration(
                 total_findings_sent[integration.id] = 0
 
                 # Process findings in batches to avoid memory issues
+                max_attempts = REPLICA_MAX_ATTEMPTS if READ_REPLICA_ALIAS else 1
                 has_findings = False
                 batch_number = 0
 
-                with rls_transaction(tenant_id, using=READ_REPLICA_ALIAS):
-                    qs = (
-                        Finding.all_objects.filter(tenant_id=tenant_id, scan_id=scan_id)
-                        .order_by("uid")
-                        .iterator()
-                    )
-
-                    for batch, _ in batched(qs, DJANGO_FINDINGS_BATCH_SIZE):
-                        batch_number += 1
-                        has_findings = True
-
-                        # Transform findings for this batch
-                        transformed_findings = [
-                            FindingOutput.transform_api_finding(
-                                finding, prowler_provider
-                            )
-                            for finding in batch
-                        ]
-
-                        # Convert to ASFF format
-                        asff_transformer = ASFF(
-                            findings=transformed_findings,
-                            file_path="",
-                            file_extension="json",
+                for attempt in range(1, max_attempts + 1):
+                    read_alias = None
+                    if READ_REPLICA_ALIAS:
+                        read_alias = (
+                            READ_REPLICA_ALIAS
+                            if attempt < max_attempts
+                            else MainRouter.default_db
                         )
-                        asff_transformer.transform(transformed_findings)
 
-                        # Get the batch of ASFF findings
-                        batch_asff_findings = asff_transformer.data
+                    try:
+                        batch_number = 0
+                        has_findings = False
+                        delivery_incomplete = False
+                        security_hub_client = None
+                        total_findings_sent[integration.id] = 0
+                        with rls_transaction(
+                            tenant_id,
+                            using=read_alias,
+                            retry_on_replica=False,
+                        ):
+                            qs = (
+                                Finding.all_objects.filter(
+                                    tenant_id=tenant_id, scan_id=scan_id
+                                )
+                                .order_by("uid")
+                                .iterator()
+                            )
 
-                        if batch_asff_findings:
-                            # Create Security Hub client for first batch or reuse existing
-                            if not security_hub_client:
-                                connected, security_hub = (
-                                    get_security_hub_client_from_integration(
-                                        integration, tenant_id, batch_asff_findings
+                            for batch, _ in batched(qs, DJANGO_FINDINGS_BATCH_SIZE):
+                                if not batch:
+                                    continue
+                                batch_number += 1
+                                has_findings = True
+
+                                # Transform findings for this batch
+                                transformed_findings = [
+                                    FindingOutput.transform_api_finding(
+                                        finding, prowler_provider
                                     )
+                                    for finding in batch
+                                ]
+
+                                # Convert to ASFF format
+                                asff_transformer = ASFF(
+                                    findings=transformed_findings,
+                                    file_path="",
+                                    file_extension="json",
                                 )
 
-                                if not connected:
-                                    logger.error(
-                                        f"Security Hub connection failed for integration {integration.id}: "
-                                        f"{security_hub.error}"
+                                # Get the batch of ASFF findings
+                                batch_asff_findings = asff_transformer.data
+                                expected_asff_findings = sum(
+                                    finding.status != "MANUAL"
+                                    for finding in transformed_findings
+                                )
+                                if len(batch_asff_findings) != expected_asff_findings:
+                                    # ASFF catches errors and can return only a converted prefix.
+                                    delivery_incomplete = True
+
+                                if batch_asff_findings:
+                                    # Create Security Hub client for first batch or reuse existing
+                                    if not security_hub_client:
+                                        connected, security_hub = (
+                                            get_security_hub_client_from_integration(
+                                                integration,
+                                                tenant_id,
+                                                batch_asff_findings,
+                                            )
+                                        )
+
+                                        if not connected:
+                                            delivery_incomplete = True
+                                            if isinstance(
+                                                security_hub.error,
+                                                SecurityHubNoEnabledRegionsError,
+                                            ):
+                                                logger.warning(
+                                                    f"Security Hub integration {integration.id} has no enabled regions"
+                                                )
+                                            else:
+                                                logger.error(
+                                                    f"Security Hub connection failed for integration {integration.id}: "
+                                                    f"{security_hub.error}"
+                                                )
+                                            break  # Skip this integration
+
+                                        security_hub_client = security_hub
+                                        logger.info(
+                                            f"Sending {'fail' if send_only_fails else 'all'} findings to Security Hub via "
+                                            f"integration {integration.id}"
+                                        )
+                                    else:
+                                        # Update findings in existing client for this batch
+                                        security_hub_client._findings_per_region = (
+                                            security_hub_client.filter(
+                                                batch_asff_findings,
+                                                send_only_fails,
+                                            )
+                                        )
+
+                                    # Count the actual payload after the SDK applies filtering.
+                                    expected_findings = sum(
+                                        len(findings)
+                                        for findings in security_hub_client._findings_per_region.values()
                                     )
-                                    with rls_transaction(
-                                        tenant_id, using=MainRouter.default_db
-                                    ):
-                                        integration.connected = False
-                                        integration.save()
-                                    break  # Skip this integration
 
-                                security_hub_client = security_hub
-                                logger.info(
-                                    f"Sending {'fail' if send_only_fails else 'all'} findings to Security Hub via "
-                                    f"integration {integration.id}"
-                                )
-                            else:
-                                # Update findings in existing client for this batch
-                                security_hub_client._findings_per_region = (
-                                    security_hub_client.filter(
-                                        batch_asff_findings, send_only_fails
-                                    )
-                                )
+                                    # Send this batch to Security Hub
+                                    try:
+                                        findings_sent = security_hub_client.batch_send_to_security_hub()
+                                        total_findings_sent[integration.id] += (
+                                            findings_sent
+                                        )
 
-                            # Send this batch to Security Hub
-                            try:
-                                findings_sent = (
-                                    security_hub_client.batch_send_to_security_hub()
-                                )
-                                total_findings_sent[integration.id] += findings_sent
+                                        if findings_sent != expected_findings:
+                                            delivery_incomplete = True
 
-                                if findings_sent > 0:
-                                    logger.debug(
-                                        f"Sent batch {batch_number} with {findings_sent} findings to Security Hub"
-                                    )
-                            except Exception as batch_error:
-                                logger.error(
-                                    f"Failed to send batch {batch_number} to Security Hub: {str(batch_error)}"
-                                )
+                                        if findings_sent > 0:
+                                            logger.debug(
+                                                f"Sent batch {batch_number} with {findings_sent} findings to Security Hub"
+                                            )
+                                    except Exception as batch_error:
+                                        delivery_incomplete = True
+                                        logger.error(
+                                            f"Failed to send batch {batch_number} to Security Hub: {str(batch_error)}"
+                                        )
 
-                        # Clear memory after processing each batch
-                        asff_transformer._data.clear()
-                        del batch_asff_findings
-                        del transformed_findings
+                                # Clear memory after processing each batch
+                                asff_transformer._data.clear()
+                                del batch_asff_findings
+                                del transformed_findings
+
+                        break
+                    except OperationalError as e:
+                        if attempt == max_attempts:
+                            raise
+
+                        delay = REPLICA_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                        logger.info(
+                            "RLS query failed during Security Hub integration "
+                            f"(attempt {attempt}/{max_attempts}), retrying in {delay}s. Error: {e}"
+                        )
+                        time.sleep(delay)
 
                 if not has_findings:
                     logger.info(
@@ -381,18 +459,19 @@ def upload_security_hub_integration(
                     )
                     integration_executions += 1
                 elif security_hub_client:
-                    if total_findings_sent[integration.id] > 0:
+                    if not delivery_incomplete:
                         logger.info(
                             f"Successfully sent {total_findings_sent[integration.id]} total findings to Security Hub via integration {integration.id}"
                         )
                         integration_executions += 1
                     else:
                         logger.warning(
-                            f"No findings were sent to Security Hub via integration {integration.id}"
+                            f"Incomplete finding delivery to Security Hub via integration {integration.id}; "
+                            f"accepted {total_findings_sent[integration.id]} findings"
                         )
 
                     # Archive previous findings if configured to do so
-                    if integration.configuration.get(
+                    if not delivery_incomplete and integration.configuration.get(
                         "archive_previous_findings", False
                     ):
                         logger.info(
@@ -409,21 +488,15 @@ def upload_security_hub_integration(
                             logger.warning(
                                 f"Failed to archive previous findings: {str(archive_error)}"
                             )
-
             except Exception as e:
                 logger.error(
                     f"Security Hub integration {integration.id} failed: {str(e)}"
                 )
-                continue
 
         result = integration_executions == len(integrations)
         if result:
             logger.info(
                 f"All Security Hub integrations completed successfully for provider {provider_id}"
-            )
-        else:
-            logger.error(
-                f"Some Security Hub integrations failed for provider {provider_id}"
             )
 
         return result
@@ -433,6 +506,55 @@ def upload_security_hub_integration(
             f"Security Hub integrations failed for provider {provider_id}: {str(e)}"
         )
         return False
+
+
+JIRA_LABEL_PREFIX = "prowler"
+
+
+def build_jira_finding_url(finding_uid: str) -> str:
+    """Build the Prowler UI link for a finding, or "" when no UI base URL is set.
+
+    The link filters by the finding ``uid`` rather than the per-scan record id so
+    it keeps resolving after the finding is seen again in later scans.
+    """
+    base_url = getattr(settings, "UI_BASE_URL", "")
+    if not base_url or not finding_uid:
+        return ""
+    return f"{base_url}/findings?filter[uid]={quote(finding_uid, safe='')}"
+
+
+def build_jira_issue_labels(
+    finding_uid: str, provider: str, severity: str, check_id: str
+) -> list[str]:
+    """Build the deterministic label set written to every Jira issue.
+
+    Labels are prefixed to avoid colliding with customer labels and sanitized so
+    Jira never rejects them; the finding-uid label is what lets a ticket be traced
+    back (or JQL-filtered) to its finding.
+    """
+    raw_labels = [
+        JIRA_LABEL_PREFIX,
+        f"{JIRA_LABEL_PREFIX}-{provider}" if provider else "",
+        f"{JIRA_LABEL_PREFIX}-{severity}" if severity else "",
+        f"{JIRA_LABEL_PREFIX}-{check_id}" if check_id else "",
+        Jira.build_finding_label(finding_uid),
+    ]
+    return Jira.sanitize_labels(raw_labels)
+
+
+def get_tenant_name(tenant_id: str) -> str:
+    """Return the tenant name for the Jira issue "Tenant Info" row, or "" if unknown.
+
+    The name is informational only, so a lookup failure must never block the send.
+    """
+    try:
+        return (
+            Tenant.objects.filter(id=tenant_id).values_list("name", flat=True).first()
+            or ""
+        )
+    except Exception:
+        logger.warning("Could not resolve tenant name for %s", tenant_id)
+        return ""
 
 
 def send_findings_to_jira(
@@ -445,8 +567,10 @@ def send_findings_to_jira(
     with rls_transaction(tenant_id):
         integration = Integration.objects.get(id=integration_id)
         jira_integration = initialize_prowler_integration(integration)
+        tenant_info = get_tenant_name(tenant_id)
 
     num_tickets_created = 0
+    error_messages = []
     for finding_id in finding_ids:
         with rls_transaction(tenant_id):
             finding_instance = (
@@ -476,35 +600,71 @@ def send_findings_to_jira(
             recommendation = remediation.get("recommendation", {})
             remediation_code = remediation.get("code", {})
 
-            # Send the individual finding to Jira
-            result = jira_integration.send_finding(
-                check_id=finding_instance.check_id,
-                check_title=check_metadata.get("checktitle", ""),
+            provider_type = finding_instance.scan.provider.provider
+            issue_labels = build_jira_issue_labels(
+                finding_uid=finding_instance.uid,
+                provider=provider_type,
                 severity=finding_instance.severity,
-                status=finding_instance.status,
-                status_extended=finding_instance.status_extended or "",
-                provider=finding_instance.scan.provider.provider,
-                region=region,
-                resource_uid=resource_uid,
-                resource_name=resource_name,
-                risk=check_metadata.get("risk", ""),
-                recommendation_text=recommendation.get("text", ""),
-                recommendation_url=recommendation.get("url", ""),
-                remediation_code_native_iac=remediation_code.get("nativeiac", ""),
-                remediation_code_terraform=remediation_code.get("terraform", ""),
-                remediation_code_cli=remediation_code.get("cli", ""),
-                remediation_code_other=remediation_code.get("other", ""),
-                resource_tags=resource_tags,
-                compliance=finding_instance.compliance or {},
-                project_key=project_key,
-                issue_type=issue_type,
+                check_id=finding_instance.check_id,
             )
+            finding_url = build_jira_finding_url(finding_instance.uid)
+
+            try:
+                # Send the individual finding to Jira
+                result = jira_integration.send_finding(
+                    check_id=finding_instance.check_id,
+                    check_title=check_metadata.get("checktitle", ""),
+                    severity=finding_instance.severity,
+                    status=finding_instance.status,
+                    status_extended=finding_instance.status_extended or "",
+                    provider=provider_type,
+                    region=region,
+                    resource_uid=resource_uid,
+                    resource_name=resource_name,
+                    risk=check_metadata.get("risk", ""),
+                    recommendation_text=recommendation.get("text", ""),
+                    recommendation_url=recommendation.get("url", ""),
+                    remediation_code_native_iac=remediation_code.get("nativeiac", ""),
+                    remediation_code_terraform=remediation_code.get("terraform", ""),
+                    remediation_code_cli=remediation_code.get("cli", ""),
+                    remediation_code_other=remediation_code.get("other", ""),
+                    resource_tags=resource_tags,
+                    compliance=finding_instance.compliance or {},
+                    project_key=project_key,
+                    issue_type=issue_type,
+                    issue_labels=issue_labels,
+                    finding_url=finding_url,
+                    tenant_info=tenant_info,
+                )
+            except JiraBaseException as error:
+                error_message = error.message or JIRA_GENERIC_SEND_ERROR
+                logger.exception(
+                    "Failed to send finding %s to Jira: %s", finding_id, error_message
+                )
+                error_messages.append(error_message)
+                continue
+            except Exception:
+                logger.exception("Failed to send finding %s to Jira", finding_id)
+                error_messages.append(JIRA_GENERIC_SEND_ERROR)
+                continue
+
             if result:
                 num_tickets_created += 1
+                logger.info(
+                    "Finding %s sent to Jira as %s",
+                    finding_id,
+                    result.get("key") if isinstance(result, dict) else result,
+                )
             else:
-                logger.error(f"Failed to send finding {finding_id} to Jira")
+                error_message = JIRA_GENERIC_SEND_ERROR
+                logger.error(error_message)
+                error_messages.append(error_message)
 
-    return {
+    result = {
         "created_count": num_tickets_created,
         "failed_count": len(finding_ids) - num_tickets_created,
     }
+    if error_messages:
+        result["error"] = "; ".join(dict.fromkeys(error_messages))
+
+    return result

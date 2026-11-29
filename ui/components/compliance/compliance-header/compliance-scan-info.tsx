@@ -1,7 +1,10 @@
-import { Divider } from "@heroui/divider";
-import { Tooltip } from "@heroui/tooltip";
-
-import { DateWithTime, EntityInfo } from "@/components/ui/entities";
+import {
+  Separator,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/shadcn";
+import { DateWithTime, EntityInfo } from "@/components/shadcn/entities";
 import { ProviderType } from "@/types";
 
 interface ComplianceScanInfoProps {
@@ -13,15 +16,15 @@ interface ComplianceScanInfoProps {
     };
     attributes: {
       name?: string;
-      completed_at: string;
+      completed_at: string | null;
     };
   };
 }
 
 export const ComplianceScanInfo = ({ scan }: ComplianceScanInfoProps) => {
   return (
-    <div className="flex items-center gap-4">
-      <div className="flex shrink-0 items-center">
+    <div className="flex w-full items-center gap-2">
+      <div className="flex min-w-0 basis-1/2 items-center overflow-hidden">
         <EntityInfo
           cloudProvider={scan.providerInfo.provider}
           entityAlias={scan.providerInfo.alias}
@@ -29,16 +32,17 @@ export const ComplianceScanInfo = ({ scan }: ComplianceScanInfoProps) => {
           showCopyAction={false}
         />
       </div>
-      <Divider orientation="vertical" className="h-8" />
-      <div className="flex flex-col items-start whitespace-nowrap">
-        <Tooltip
-          content={scan.attributes.name || "- -"}
-          placement="top"
-          size="sm"
-        >
-          <p className="text-default-500 text-xs">
+      <Separator orientation="vertical" className="h-8 shrink-0" />
+      <div className="flex min-w-0 basis-1/2 flex-col items-start overflow-hidden">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <p className="text-text-neutral-tertiary truncate text-xs">
+              {scan.attributes.name || "- -"}
+            </p>
+          </TooltipTrigger>
+          <TooltipContent side="top">
             {scan.attributes.name || "- -"}
-          </p>
+          </TooltipContent>
         </Tooltip>
         <DateWithTime inline dateTime={scan.attributes.completed_at} />
       </div>

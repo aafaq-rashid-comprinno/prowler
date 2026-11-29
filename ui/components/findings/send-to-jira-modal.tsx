@@ -1,228 +1,331 @@
 "use client";
 
-import { Input } from "@heroui/input";
-import { Select, SelectItem } from "@heroui/select";
 import { zodResolver } from "@hookform/resolvers/zod";
-import type { Selection } from "@react-types/shared";
-import { Search, Send } from "lucide-react";
-import { type Dispatch, type SetStateAction, useEffect, useState } from "react";
+import { Send } from "lucide-react";
+import { type Dispatch, type SetStateAction, useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
 import {
   getJiraIntegrations,
-  pollJiraDispatchTask,
-  sendFindingToJira,
+  getJiraIssueTypes,
 } from "@/actions/integrations/jira-dispatch";
-import { JiraIcon } from "@/components/icons/services/IconServices";
-import { useToast } from "@/components/ui";
-import { CustomAlertModal } from "@/components/ui/custom";
-import { CustomBanner } from "@/components/ui/custom/custom-banner";
+import { CustomBanner } from "@/components/shadcn/custom/custom-banner";
+import { CustomRadio } from "@/components/shadcn/custom/custom-radio";
+import { Form, FormField, FormMessage } from "@/components/shadcn/form";
+import { FormButtons } from "@/components/shadcn/form/form-buttons";
+import { Modal } from "@/components/shadcn/modal";
+import { RadioGroup } from "@/components/shadcn/radio-group/radio-group";
+import { EnhancedMultiSelect } from "@/components/shadcn/select/enhanced-multi-select";
+import { Skeleton } from "@/components/shadcn/skeleton/skeleton";
+import { toast, ToastAction } from "@/components/shadcn/toast";
+import { useMountEffect } from "@/hooks/use-mount-effect";
 import {
-  Form,
-  FormControl,
-  FormField,
-  FormMessage,
-} from "@/components/ui/form";
-import { FormButtons } from "@/components/ui/form/form-buttons";
-import { IntegrationProps } from "@/types/integrations";
+  executeJiraDispatchBatches,
+  type JiraDispatchSettings,
+} from "@/lib/jira-dispatch-execution";
+import { getJiraSelectionBatches } from "@/lib/jira-dispatch-selection";
+import {
+  type IntegrationProps,
+  JIRA_DISPATCH_MODE,
+  JIRA_DISPATCH_TARGET,
+  type JiraDispatchMode,
+  type JiraDispatchTargetBatch,
+  type JiraSelection,
+} from "@/types/integrations";
 
-interface SendToJiraModalProps {
+import {
+  buildJiraDispatchChoiceCopy,
+  JIRA_SELECTION_KIND,
+} from "./send-to-jira-modal-copy";
+
+export interface SendToJiraModalProps {
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
-  findingId: string;
+  selection: JiraSelection;
   findingTitle?: string;
+  defaultDispatchMode?: JiraDispatchMode;
+  canChooseGroupedDispatch?: boolean;
+  isFindingGroupSelection?: boolean;
+  selectedResourceCount?: number;
+  description?: string;
 }
 
 const sendToJiraSchema = z.object({
   integration: z.string().min(1, "Please select a Jira integration"),
   project: z.string().min(1, "Please select a project"),
   issueType: z.string().min(1, "Please select an issue type"),
+  dispatchMode: z.enum([
+    JIRA_DISPATCH_MODE.GROUPED,
+    JIRA_DISPATCH_MODE.INDIVIDUAL,
+  ]),
 });
 
 type SendToJiraFormData = z.infer<typeof sendToJiraSchema>;
 
-const selectorClassNames = {
-  trigger: "min-h-12",
-  popoverContent: "bg-bg-neutral-secondary",
-  listboxWrapper: "max-h-[300px] bg-bg-neutral-secondary",
-  listbox: "gap-0",
-  label: "tracking-tight font-light !text-text-neutral-secondary text-xs z-0!",
-  value: "text-text-neutral-secondary text-small",
+const getConfiguredIssueTypes = (
+  integration: IntegrationProps | undefined,
+  projectKey: string,
+) => {
+  const configuredIssueTypes = integration?.attributes.configuration
+    .issue_types as Record<string, string[]> | undefined;
+
+  return configuredIssueTypes &&
+    typeof configuredIssueTypes === "object" &&
+    !Array.isArray(configuredIssueTypes)
+    ? (configuredIssueTypes[projectKey] ?? [])
+    : [];
 };
 
-// The commented code is related to issue types, which are not required for the first implementation, but will be used in the future
-export const SendToJiraModal = ({
-  isOpen,
+const SendToJiraModalContent = ({
   onOpenChange,
-  findingId,
+  selection,
   findingTitle,
-}: SendToJiraModalProps) => {
-  const { toast } = useToast();
+  defaultDispatchMode = JIRA_DISPATCH_MODE.INDIVIDUAL,
+  canChooseGroupedDispatch = false,
+  isFindingGroupSelection = false,
+  selectedResourceCount,
+  description,
+}: Omit<SendToJiraModalProps, "isOpen">) => {
   const [integrations, setIntegrations] = useState<IntegrationProps[]>([]);
-  const [isFetchingIntegrations, setIsFetchingIntegrations] = useState(false);
-  const [searchProjectValue, setSearchProjectValue] = useState("");
-  // const [searchIssueTypeValue, setSearchIssueTypeValue] = useState("");
+  const [isFetchingIntegrations, setIsFetchingIntegrations] = useState(true);
+  const [fetchedIssueTypes, setFetchedIssueTypes] = useState<
+    Record<string, string[]>
+  >({});
+  const [isFetchingIssueTypes, setIsFetchingIssueTypes] = useState(false);
 
   const form = useForm<SendToJiraFormData>({
     resolver: zodResolver(sendToJiraSchema),
     defaultValues: {
       integration: "",
       project: "",
-      // Default to Task while issue types are not fetched/required
-      issueType: "Task",
+      issueType: "",
+      dispatchMode: defaultDispatchMode,
     },
   });
 
-  const selectedIntegration = form.watch("integration");
-  // const selectedProject = form.watch("project");
+  const jiraTargetBatches = getJiraSelectionBatches(selection);
+  const findingTargetCount = jiraTargetBatches
+    .filter((batch) => batch.targetType === JIRA_DISPATCH_TARGET.FINDING_ID)
+    .reduce((count, batch) => count + batch.targetIds.length, 0);
+  const jiraSelectedResourceCount = selectedResourceCount ?? findingTargetCount;
+  const shouldShowDispatchChoice =
+    (canChooseGroupedDispatch || findingTargetCount > 1) &&
+    (findingTargetCount > 1 || jiraSelectedResourceCount > 1);
+  const checkIdBatches = jiraTargetBatches.filter(
+    (batch) => batch.targetType === JIRA_DISPATCH_TARGET.CHECK_ID,
+  );
+  const hasOnlySingleFindingGroupBatch =
+    jiraTargetBatches.length === 1 &&
+    checkIdBatches.length === 1 &&
+    checkIdBatches[0].targetIds.length === 1;
+  const isSelectedFindingGroupFlow =
+    shouldShowDispatchChoice &&
+    (isFindingGroupSelection || hasOnlySingleFindingGroupBatch);
+  const jiraDispatchChoiceCopy = buildJiraDispatchChoiceCopy({
+    selectedCount:
+      findingTargetCount > 1 ? findingTargetCount : jiraSelectedResourceCount,
+    isSelectedFindingGroupFlow,
+    selectionKind:
+      findingTargetCount > 1
+        ? JIRA_SELECTION_KIND.FINDINGS
+        : JIRA_SELECTION_KIND.RESOURCES,
+  });
 
+  const selectedIntegration = form.watch("integration");
+  const selectedProject = form.watch("project");
+  const selectedIntegrationData = integrations.find(
+    (integration) => integration.id === selectedIntegration,
+  );
+  const projects =
+    selectedIntegrationData?.attributes.configuration.projects ?? {};
+  const projectEntries = Object.entries(projects);
+  const configuredIssueTypes = getConfiguredIssueTypes(
+    selectedIntegrationData,
+    selectedProject,
+  );
+  const issueTypesForProject =
+    configuredIssueTypes.length > 0
+      ? configuredIssueTypes
+      : (fetchedIssueTypes[`${selectedIntegration}:${selectedProject}`] ?? []);
   const hasConnectedIntegration = integrations.some(
-    (i) => i.attributes.connected === true,
+    (integration) => integration.attributes.connected === true,
   );
 
-  const getSelectedValue = (keys: Selection): string => {
-    if (keys === "all") return "";
-    const first = Array.from(keys)[0];
-    return first !== null ? String(first) : "";
-  };
-
-  const setOpenForFormButtons: Dispatch<SetStateAction<boolean>> = (value) => {
-    const next = typeof value === "function" ? value(isOpen) : value;
-    onOpenChange(next);
-  };
-
-  // Fetch Jira integrations when modal opens
-  useEffect(() => {
-    if (isOpen) {
-      const fetchJiraIntegrations = async () => {
-        setIsFetchingIntegrations(true);
-
-        try {
-          const result = await getJiraIntegrations();
-          if (!result.success) {
-            throw new Error(
-              result.error || "Unable to fetch Jira integrations",
-            );
-          }
-          setIntegrations(result.data);
-          // Auto-select if only one integration
-          if (result.data.length === 1) {
-            form.setValue("integration", result.data[0].id);
-          }
-        } catch (error) {
-          const message =
-            error instanceof Error && error.message
-              ? error.message
-              : "Failed to load Jira integrations";
-          toast({
-            variant: "destructive",
-            title: "Failed to load integrations",
-            description: message,
-          });
-        } finally {
-          setIsFetchingIntegrations(false);
-        }
-      };
-
-      fetchJiraIntegrations();
-    } else {
-      // Reset form when modal closes
-      form.reset();
-      setSearchProjectValue("");
-      // setSearchIssueTypeValue("");
-    }
-  }, [isOpen, form, toast]);
-
-  const handleSubmit = async (data: SendToJiraFormData) => {
-    // Close modal immediately; continue processing in background
-    onOpenChange(false);
+  useMountEffect(() => {
+    let active = true;
 
     void (async () => {
       try {
-        // Send the finding to Jira
-        const result = await sendFindingToJira(
-          data.integration,
-          findingId,
-          data.project,
-          data.issueType,
-        );
-
+        const result = await getJiraIntegrations();
+        if (!active) return;
         if (!result.success) {
-          throw new Error(result.error || "Failed to send to Jira");
+          throw new Error(result.error || "Unable to fetch Jira integrations");
         }
 
-        // Poll for task completion and notify once
-        const taskResult = await pollJiraDispatchTask(result.taskId);
-
-        if (!taskResult.success) {
-          throw new Error(taskResult.error || "Failed to create Jira issue");
+        setIntegrations(result.data);
+        if (result.data.length === 1) {
+          form.setValue("integration", result.data[0].id);
         }
-
-        toast({
-          title: "Success!",
-          description:
-            taskResult.message || "Finding sent to Jira successfully",
-        });
       } catch (error) {
+        if (!active) return;
         const message =
           error instanceof Error && error.message
             ? error.message
-            : "Failed to send finding to Jira";
+            : "Failed to load Jira integrations";
         toast({
           variant: "destructive",
-          title: "Error",
+          title: "Failed to load integrations",
           description: message,
         });
+      } finally {
+        if (active) setIsFetchingIntegrations(false);
       }
     })();
+
+    return () => {
+      active = false;
+    };
+  });
+
+  const setOpenForFormButtons: Dispatch<SetStateAction<boolean>> = (value) => {
+    const nextOpen = typeof value === "function" ? value(true) : value;
+    onOpenChange(nextOpen);
   };
 
-  const selectedIntegrationData = integrations.find(
-    (i) => i.id === selectedIntegration,
-  );
+  const loadIssueTypes = async (integrationId: string, projectKey: string) => {
+    const integration = integrations.find((item) => item.id === integrationId);
+    if (
+      !integrationId ||
+      !projectKey ||
+      getConfiguredIssueTypes(integration, projectKey).length > 0 ||
+      fetchedIssueTypes[`${integrationId}:${projectKey}`]
+    ) {
+      return;
+    }
 
-  const projects: Record<string, string> =
-    selectedIntegrationData?.attributes.configuration.projects ??
-    ({} as Record<string, string>);
+    setIsFetchingIssueTypes(true);
+    try {
+      const result = await getJiraIssueTypes(integrationId, projectKey);
+      if (result.success) {
+        setFetchedIssueTypes((current) => ({
+          ...current,
+          [`${integrationId}:${projectKey}`]: result.issueTypes,
+        }));
+        return;
+      }
 
-  const projectEntries = Object.entries(projects);
-  const shouldShowProjectSearch = projectEntries.length > 5;
-  // const issueTypes: string[] =
-  //   selectedIntegrationData?.attributes.configuration.issue_types ||
-  //   ([] as string[]);
+      toast({
+        variant: "destructive",
+        title: "Failed to load issue types",
+        description:
+          result.error || "Unable to fetch issue types for this project",
+      });
+    } catch {
+      toast({
+        variant: "destructive",
+        title: "Failed to load issue types",
+        description: "Unable to fetch issue types for this project",
+      });
+    } finally {
+      setIsFetchingIssueTypes(false);
+    }
+  };
 
-  // Filter projects based on search
-  const filteredProjects = (() => {
-    if (!searchProjectValue) return projectEntries;
+  async function processBatches(
+    batches: JiraDispatchTargetBatch[],
+    settings: JiraDispatchSettings,
+  ) {
+    const result = await executeJiraDispatchBatches(batches, settings);
+    const retryBatches = result.retryBatch ? [result.retryBatch] : [];
+    const retryAction =
+      retryBatches.length > 0 ? (
+        <ToastAction
+          altText="Retry failed Jira dispatches"
+          onClick={async () => {
+            toast({
+              title: "Retry started",
+              description: "Retrying only the Jira dispatches that failed.",
+            });
+            await processBatches(retryBatches, settings);
+          }}
+        >
+          Retry failed
+        </ToastAction>
+      ) : undefined;
 
-    const lowerSearch = searchProjectValue.toLowerCase();
-    return projectEntries.filter(
-      ([key, name]) =>
-        key.toLowerCase().includes(lowerSearch) ||
-        name.toLowerCase().includes(lowerSearch),
-    );
-  })();
+    if (result.errors.length > 0 || result.warnings.length > 0) {
+      if (result.successfulTaskCount > 0) {
+        toast({
+          title: "Partial success",
+          description: `${result.successMessage || "Some Jira issues were created successfully."} Some Jira dispatches failed: ${[
+            ...result.warnings,
+            ...result.errors,
+          ].join(" ")}`,
+          ...(retryAction ? { action: retryAction } : {}),
+        });
+        return;
+      }
 
-  // Filter issue types based on search
-  // const filteredIssueTypes = useMemo(() => {
-  //   if (!searchIssueTypeValue) return issueTypes;
+      toast({
+        variant: "destructive",
+        title: "Error",
+        description: [...result.warnings, ...result.errors].join(" "),
+        ...(retryAction ? { action: retryAction } : {}),
+      });
+      return;
+    }
 
-  //   const lowerSearch = searchIssueTypeValue.toLowerCase();
-  //   return issueTypes.filter((type) =>
-  //     type.toLowerCase().includes(lowerSearch),
-  //   );
-  // }, [issueTypes, searchIssueTypeValue]);
+    toast({
+      title: "Success!",
+      description: result.successMessage || "Finding sent to Jira successfully",
+    });
+  }
+
+  const handleSubmit = async (data: SendToJiraFormData) => {
+    onOpenChange(false);
+
+    void processBatches(jiraTargetBatches, {
+      integrationId: data.integration,
+      projectKey: data.project,
+      issueType: data.issueType,
+      dispatchMode: data.dispatchMode,
+    }).catch(() => {
+      toast({
+        variant: "destructive",
+        title: "Error",
+        description:
+          "The Jira dispatch could not be processed. Check Jira before retrying.",
+      });
+    });
+  };
+
+  const issueTypeOptions = issueTypesForProject.map((type) => ({
+    value: type,
+    label: type,
+  }));
+  const integrationOptions = integrations.map((integration) => ({
+    value: integration.id,
+    label: integration.attributes.configuration.domain || integration.id,
+  }));
+  const projectOptions = projectEntries.map(([key, name]) => ({
+    value: key,
+    label: `${key} - ${name}`,
+  }));
 
   return (
-    <CustomAlertModal
-      isOpen={isOpen}
+    <Modal
+      open
       onOpenChange={onOpenChange}
       title="Send Finding to Jira"
       description={
-        findingTitle
-          ? `Create a Jira issue for: "${findingTitle}"`
-          : "Select integration, project and issue type to create a Jira issue"
+        description
+          ? description
+          : shouldShowDispatchChoice
+            ? jiraDispatchChoiceCopy.description
+            : findingTitle
+              ? `Create a Jira issue for: "${findingTitle}"`
+              : "Select integration, project and issue type to create a Jira issue"
       }
     >
       <Form {...form}>
@@ -230,138 +333,172 @@ export const SendToJiraModal = ({
           onSubmit={form.handleSubmit(handleSubmit)}
           className="flex flex-col gap-4"
         >
-          {/* Integration Selection */}
-          {integrations.length > 1 && (
+          {isFetchingIntegrations && (
+            <div className="flex flex-col gap-1.5">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-12 w-full rounded-md" />
+            </div>
+          )}
+
+          {!isFetchingIntegrations && integrations.length > 1 && (
             <FormField
               control={form.control}
               name="integration"
               render={({ field }) => (
-                <>
-                  <FormControl>
-                    <Select
-                      label="Jira Integration"
-                      placeholder="Select a Jira integration"
-                      selectedKeys={
-                        field.value ? new Set([field.value]) : new Set()
-                      }
-                      onSelectionChange={(keys: Selection) => {
-                        const value = getSelectedValue(keys);
-                        field.onChange(value);
-                        // Reset dependent fields
-                        form.setValue("project", "");
-                        // Keep issue type defaulting to Task
-                        form.setValue("issueType", "Task");
-                        setSearchProjectValue("");
-                        // setSearchIssueTypeValue("");
-                      }}
-                      variant="bordered"
-                      labelPlacement="inside"
-                      isDisabled={isFetchingIntegrations}
-                      isInvalid={!!form.formState.errors.integration}
-                      startContent={<JiraIcon size={16} />}
-                      classNames={selectorClassNames}
-                    >
-                      {integrations.map((integration) => (
-                        <SelectItem
-                          key={integration.id}
-                          textValue={
-                            integration.attributes.configuration.domain
-                          }
-                        >
-                          <div className="flex items-center gap-2">
-                            <JiraIcon size={16} />
-                            <span>
-                              {integration.attributes.configuration.domain}
-                            </span>
-                          </div>
-                        </SelectItem>
-                      ))}
-                    </Select>
-                  </FormControl>
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="jira-integration-select"
+                    className="text-text-neutral-secondary text-xs font-light tracking-tight"
+                  >
+                    Jira Integration
+                  </label>
+                  <EnhancedMultiSelect
+                    id="jira-integration-select"
+                    options={integrationOptions}
+                    onValueChange={(values) => {
+                      field.onChange(values.at(-1) ?? "");
+                      form.setValue("project", "");
+                      form.setValue("issueType", "");
+                      setFetchedIssueTypes({});
+                    }}
+                    defaultValue={field.value ? [field.value] : []}
+                    placeholder="Select a Jira integration"
+                    searchable
+                    emptyIndicator="No integrations found."
+                    disabled={isFetchingIntegrations}
+                    hideSelectAll
+                    maxCount={1}
+                    closeOnSelect
+                    resetOnDefaultValueChange
+                  />
                   <FormMessage className="text-text-error text-xs" />
-                </>
+                </div>
               )}
             />
           )}
 
-          {/* Project Selection - Enhanced Style */}
-          {selectedIntegration && Object.keys(projects).length > 0 && (
+          {!isFetchingIntegrations &&
+            selectedIntegration &&
+            projectEntries.length > 0 && (
+              <FormField
+                control={form.control}
+                name="project"
+                render={({ field }) => (
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor="jira-project-select"
+                      className="text-text-neutral-secondary text-xs font-light tracking-tight"
+                    >
+                      Project
+                    </label>
+                    <EnhancedMultiSelect
+                      id="jira-project-select"
+                      options={projectOptions}
+                      onValueChange={(values) => {
+                        const projectKey = values.at(-1) ?? "";
+                        field.onChange(projectKey);
+                        form.setValue("issueType", "");
+                        void loadIssueTypes(selectedIntegration, projectKey);
+                      }}
+                      defaultValue={field.value ? [field.value] : []}
+                      placeholder="Select a Jira project"
+                      searchable
+                      emptyIndicator="No projects found."
+                      hideSelectAll
+                      maxCount={1}
+                      closeOnSelect
+                      resetOnDefaultValueChange
+                    />
+                    <FormMessage className="text-text-error text-xs" />
+                  </div>
+                )}
+              />
+            )}
+
+          {selectedProject && (
             <FormField
               control={form.control}
-              name="project"
+              name="issueType"
               render={({ field }) => (
-                <>
-                  <FormControl>
-                    <Select
-                      label="Project"
-                      placeholder="Select a Jira project"
-                      selectedKeys={
-                        field.value ? new Set([field.value]) : new Set()
-                      }
-                      onSelectionChange={(keys: Selection) => {
-                        const value = getSelectedValue(keys);
-                        field.onChange(value);
-                        // Keep issue type defaulting to Task when project changes
-                        form.setValue("issueType", "Task");
-                        // setSearchIssueTypeValue("");
-                      }}
-                      variant="bordered"
-                      labelPlacement="inside"
-                      isInvalid={!!form.formState.errors.project}
-                      classNames={selectorClassNames}
-                      listboxProps={{
-                        topContent: shouldShowProjectSearch ? (
-                          <div className="sticky top-0 z-10 py-2">
-                            <Input
-                              isClearable
-                              placeholder="Search projects..."
-                              size="sm"
-                              variant="bordered"
-                              startContent={<Search size={16} />}
-                              value={searchProjectValue}
-                              onValueChange={setSearchProjectValue}
-                              onClear={() => setSearchProjectValue("")}
-                              classNames={{
-                                inputWrapper:
-                                  "border-border-input-primary bg-bg-input-primary hover:bg-bg-neutral-secondary",
-                                input: "text-small",
-                                clearButton: "text-default-400",
-                              }}
-                            />
-                          </div>
-                        ) : null,
-                      }}
-                    >
-                      {filteredProjects.map(([key, name]) => (
-                        <SelectItem key={key} textValue={`${key} - ${name}`}>
-                          <div className="flex w-full items-center justify-between py-1">
-                            <div className="flex min-w-0 flex-1 items-center gap-3">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-small font-semibold">
-                                    {key}
-                                  </span>
-                                  <span className="text-tiny text-default-500">
-                                    -
-                                  </span>
-                                  <span className="text-small truncate">
-                                    {name}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </SelectItem>
-                      ))}
-                    </Select>
-                  </FormControl>
+                <div className="flex flex-col gap-1.5">
+                  <label
+                    htmlFor="jira-issue-type-select"
+                    className="text-text-neutral-secondary text-xs font-light tracking-tight"
+                  >
+                    Issue Type
+                  </label>
+                  <EnhancedMultiSelect
+                    id="jira-issue-type-select"
+                    options={issueTypeOptions}
+                    onValueChange={(values) =>
+                      field.onChange(values.at(-1) ?? "")
+                    }
+                    defaultValue={field.value ? [field.value] : []}
+                    placeholder={
+                      isFetchingIssueTypes
+                        ? "Loading issue types..."
+                        : "Select an issue type"
+                    }
+                    searchable
+                    emptyIndicator="No issue types found."
+                    disabled={isFetchingIssueTypes}
+                    hideSelectAll
+                    maxCount={1}
+                    closeOnSelect
+                    resetOnDefaultValueChange
+                  />
                   <FormMessage className="text-text-error text-xs" />
-                </>
+                </div>
               )}
             />
           )}
 
-          {/* No integrations or none connected message */}
+          {shouldShowDispatchChoice && (
+            <FormField
+              control={form.control}
+              name="dispatchMode"
+              render={({ field }) => (
+                <div className="flex flex-col gap-2">
+                  <span className="text-text-neutral-secondary text-xs font-light tracking-tight">
+                    Jira issue creation mode
+                  </span>
+                  <RadioGroup
+                    value={field.value}
+                    onValueChange={field.onChange}
+                  >
+                    <CustomRadio
+                      value={JIRA_DISPATCH_MODE.GROUPED}
+                      ariaLabel="Create one Jira issue"
+                    >
+                      <span className="flex flex-col gap-1">
+                        <span className="text-text-neutral-primary text-sm font-medium">
+                          {jiraDispatchChoiceCopy.groupedTitle}
+                        </span>
+                        <span className="text-text-neutral-secondary text-xs">
+                          {jiraDispatchChoiceCopy.groupedHelp}
+                        </span>
+                      </span>
+                    </CustomRadio>
+                    <CustomRadio
+                      value={JIRA_DISPATCH_MODE.INDIVIDUAL}
+                      ariaLabel="Create separate Jira issues"
+                    >
+                      <span className="flex flex-col gap-1">
+                        <span className="text-text-neutral-primary text-sm font-medium">
+                          Create separate Jira issues
+                        </span>
+                        <span className="text-text-neutral-secondary text-xs">
+                          {jiraDispatchChoiceCopy.individualHelp}
+                        </span>
+                      </span>
+                    </CustomRadio>
+                  </RadioGroup>
+                  <FormMessage className="text-text-error text-xs" />
+                </div>
+              )}
+            />
+          )}
+
           {!isFetchingIntegrations &&
           (integrations.length === 0 || !hasConnectedIntegration) ? (
             <CustomBanner
@@ -369,6 +506,7 @@ export const SendToJiraModal = ({
               message="Please add or connect an integration first"
               buttonLabel="Configure"
               buttonLink="/integrations/jira"
+              onButtonClick={() => onOpenChange(false)}
             />
           ) : (
             <FormButtons
@@ -381,6 +519,7 @@ export const SendToJiraModal = ({
                 !form.formState.isValid ||
                 form.formState.isSubmitting ||
                 isFetchingIntegrations ||
+                isFetchingIssueTypes ||
                 integrations.length === 0 ||
                 !hasConnectedIntegration
               }
@@ -389,6 +528,12 @@ export const SendToJiraModal = ({
           )}
         </form>
       </Form>
-    </CustomAlertModal>
+    </Modal>
   );
+};
+
+export const SendToJiraModal = ({ isOpen, ...props }: SendToJiraModalProps) => {
+  if (!isOpen) return null;
+
+  return <SendToJiraModalContent {...props} />;
 };

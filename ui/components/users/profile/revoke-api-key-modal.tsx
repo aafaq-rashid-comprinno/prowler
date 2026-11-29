@@ -1,16 +1,12 @@
 "use client";
 
-import { Snippet } from "@heroui/snippet";
-import { Trash2Icon } from "lucide-react";
+import { AlertTriangle, Trash2Icon } from "lucide-react";
 
 import { revokeApiKey } from "@/actions/api-keys/api-keys";
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from "@/components/ui/alert/Alert";
-import { CustomAlertModal } from "@/components/ui/custom/custom-alert-modal";
-import { ModalButtons } from "@/components/ui/custom/custom-modal-buttons";
+import { Alert, AlertDescription, AlertTitle } from "@/components/shadcn/alert";
+import { CodeSnippet } from "@/components/shadcn/code-snippet/code-snippet";
+import { ModalButtons } from "@/components/shadcn/custom/custom-modal-buttons";
+import { Modal } from "@/components/shadcn/modal";
 
 import { FALLBACK_VALUES } from "./api-keys/constants";
 import { EnrichedApiKey } from "./api-keys/types";
@@ -49,15 +45,16 @@ export const RevokeApiKeyModal = ({
   });
 
   return (
-    <CustomAlertModal
-      isOpen={isOpen}
+    <Modal
+      open={isOpen}
       onOpenChange={(open) => !open && handleClose()}
       title="Revoke API Key"
       size="lg"
     >
       <div className="flex flex-col gap-4">
-        <Alert variant="destructive">
-          <AlertTitle>⚠️ Warning</AlertTitle>
+        <Alert variant="error">
+          <AlertTriangle />
+          <AlertTitle>Warning</AlertTitle>
           <AlertDescription>
             This action cannot be undone. This API key will be revoked and will
             no longer work.
@@ -67,20 +64,17 @@ export const RevokeApiKeyModal = ({
         <div className="flex flex-col gap-2">
           <p>Are you sure you want to revoke this API key?</p>
 
-          <Snippet
-            hideSymbol
-            hideCopyButton={true}
-            classNames={{
-              pre: "font-mono text-sm break-all whitespace-pre-wrap",
-            }}
-          >
-            <p>{apiKey?.attributes.name || FALLBACK_VALUES.UNNAMED_KEY}</p>
-            <p className="mt-1 text-xs">Prefix: {apiKey?.attributes.prefix}</p>
-          </Snippet>
+          <CodeSnippet
+            value={`${apiKey?.attributes.name || FALLBACK_VALUES.UNNAMED_KEY}\nPrefix: ${apiKey?.attributes.prefix}`}
+            hideCopyButton
+            multiline
+            className="w-full px-3 py-2 text-sm"
+          />
         </div>
 
         {error && (
-          <Alert variant="destructive">
+          <Alert variant="error">
+            <AlertTriangle />
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
@@ -95,6 +89,6 @@ export const RevokeApiKeyModal = ({
         submitColor="danger"
         submitIcon={<Trash2Icon size={24} />}
       />
-    </CustomAlertModal>
+    </Modal>
   );
 };

@@ -1,3 +1,27 @@
+import type { FindingDelta, FindingStatus, Severity } from "./components";
+import type { FindingTriageSummary } from "./findings-triage";
+
+export interface ResourceFindingCheckMetadata {
+  checktitle?: string;
+}
+
+export interface ResourceFindingAttributes {
+  status: FindingStatus;
+  severity: Severity;
+  muted?: boolean;
+  muted_reason?: string;
+  delta?: Exclude<FindingDelta, null>;
+  updated_at?: string;
+  check_metadata?: ResourceFindingCheckMetadata;
+}
+
+export interface ResourceFinding {
+  type: "findings";
+  id: string;
+  triage?: FindingTriageSummary;
+  attributes: ResourceFindingAttributes;
+}
+
 export interface ResourceProps {
   type: "resources";
   id: string;
@@ -10,7 +34,11 @@ export interface ResourceProps {
     service: string;
     tags: Record<string, string>;
     type: string;
+    groups: string[] | null;
     failed_findings_count: number;
+    details: string | null;
+    partition: string | null;
+    metadata: Record<string, unknown> | null;
   };
   relationships: {
     provider: {
@@ -68,7 +96,7 @@ interface ResourceItemProps {
     severity: "informational" | "low" | "medium" | "high" | "critical";
     check_id: string;
     check_metadata: CheckMetadataProps;
-    raw_result: Record<string, any>;
+    raw_result: Record<string, unknown>;
     inserted_at: string;
     updated_at: string;
     first_seen_at: string;
@@ -110,7 +138,7 @@ interface CheckMetadataProps {
   relatedto: string[];
   categories: string[];
   checktitle: string;
-  compliance: any;
+  compliance: unknown;
   relatedurl: string;
   description: string;
   remediation: {
@@ -140,4 +168,25 @@ export interface ResourceApiResponse {
   data: ResourceProps;
   included: ResourceItemProps[];
   meta: Meta;
+}
+
+export interface ResourceEventAttributes {
+  event_time: string;
+  event_name: string;
+  event_source: string;
+  actor: string;
+  actor_uid: string;
+  actor_type: string;
+  source_ip_address: string;
+  user_agent: string;
+  request_data: Record<string, unknown> | null;
+  response_data: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+}
+
+export interface ResourceEventProps {
+  type: "resource-events";
+  id: string;
+  attributes: ResourceEventAttributes;
 }

@@ -18,8 +18,13 @@ class SQLServer(AzureService):
         sql_servers = {}
         for subscription, client in self.clients.items():
             try:
+                sql_servers_list = self.list_with_rg_scope(
+                    subscription,
+                    client.servers.list,
+                    client.servers.list_by_resource_group,
+                )
+
                 sql_servers.update({subscription: []})
-                sql_servers_list = client.servers.list()
                 for sql_server in sql_servers_list:
                     resource_group = self._get_resource_group(sql_server.id)
                     auditing_policies = self._get_server_blob_auditing_policies(
@@ -72,7 +77,7 @@ class SQLServer(AzureService):
                     )
             except Exception as error:
                 logger.error(
-                    f"Subscription name: {subscription} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                    f"Subscription ID: {subscription} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                 )
         return sql_servers
 
@@ -141,7 +146,7 @@ class SQLServer(AzureService):
                 )
         except Exception as error:
             logger.error(
-                f"Subscription name: {subscription} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                f"Subscription ID: {subscription} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
         return databases
 
@@ -152,15 +157,20 @@ class SQLServer(AzureService):
             server_name=server_name,
             vulnerability_assessment_name="default",
         )
+        recurring_scans = vulnerability_assessment.recurring_scans
         return ServerVulnerabilityAssessment(
             id=vulnerability_assessment.id,
             name=vulnerability_assessment.name,
             type=vulnerability_assessment.type,
             storage_container_path=vulnerability_assessment.storage_container_path,
-            recurring_scans=VulnerabilityAssessmentRecurringScans(
-                is_enabled=vulnerability_assessment.recurring_scans.is_enabled,
-                emails=vulnerability_assessment.recurring_scans.emails,
-                email_subscription_admins=vulnerability_assessment.recurring_scans.email_subscription_admins,
+            recurring_scans=(
+                VulnerabilityAssessmentRecurringScans(
+                    is_enabled=recurring_scans.is_enabled,
+                    emails=recurring_scans.emails,
+                    email_subscription_admins=recurring_scans.email_subscription_admins,
+                )
+                if recurring_scans is not None
+                else None
             ),
         )
 
@@ -287,7 +297,7 @@ class ServerVulnerabilityAssessment:
     name: str
     type: str
     storage_container_path: str
-    recurring_scans: VulnerabilityAssessmentRecurringScans
+    recurring_scans: Optional[VulnerabilityAssessmentRecurringScans]
 
 
 @dataclass

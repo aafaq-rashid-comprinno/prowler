@@ -4,39 +4,52 @@ import { format } from "date-fns";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
-import {
-  deleteIntegration,
-  testIntegrationConnection,
-  updateIntegration,
-} from "@/actions/integrations";
+import { deleteIntegration, updateIntegration } from "@/actions/integrations";
 import { AmazonS3Icon } from "@/components/icons/services/IconServices";
 import {
   IntegrationActionButtons,
   IntegrationCardHeader,
   IntegrationSkeleton,
 } from "@/components/integrations/shared";
-import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomAlertModal } from "@/components/ui/custom";
-import { DataTablePagination } from "@/components/ui/table/data-table-pagination";
-import { triggerTestConnectionWithDelay } from "@/lib/integrations/test-connection-helper";
+import {
+  Button,
+  useToast,
+  Card,
+  CardContent,
+  CardHeader,
+} from "@/components/shadcn";
+import { Modal } from "@/components/shadcn/modal";
+import { DataTablePagination } from "@/components/shadcn/table/data-table-pagination";
+import { PremiumBadge } from "@/components/shared/premium-badge";
+import {
+  executeIntegrationConnectionTest,
+  triggerTestConnectionWithDelay,
+} from "@/lib/integrations/test-connection-helper";
+import { isCloud } from "@/lib/shared/env";
+import { useCloudUpgradeStore } from "@/store";
 import { MetaDataProps } from "@/types";
+import {
+  CLOUD_UPGRADE_FEATURE,
+  PAID_PLAN_UPGRADE_FEATURE,
+} from "@/types/cloud-upgrade";
 import { IntegrationProps } from "@/types/integrations";
 import { ProviderProps } from "@/types/providers";
 
-import { Card, CardContent, CardHeader } from "../../shadcn";
 import { S3IntegrationForm } from "./s3-integration-form";
 
 interface S3IntegrationsManagerProps {
   integrations: IntegrationProps[];
   providers: ProviderProps[];
   metadata?: MetaDataProps;
+  /** Cloud tenant without a paid plan: adding opens the paid plan upgrade. */
+  subscriptionOnly?: boolean;
 }
 
 export const S3IntegrationsManager = ({
   integrations,
   providers,
   metadata,
+  subscriptionOnly = false,
 }: S3IntegrationsManagerProps) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingIntegration, setEditingIntegration] =
@@ -51,8 +64,23 @@ export const S3IntegrationsManager = ({
   const [integrationToDelete, setIntegrationToDelete] =
     useState<IntegrationProps | null>(null);
   const { toast } = useToast();
+  const openCloudUpgrade = useCloudUpgradeStore(
+    (state) => state.openCloudUpgrade,
+  );
+  // Adding S3 integrations needs a paid Prowler Cloud plan; everyone else gets the upsell.
+  const canAddIntegrations = isCloud();
 
   const handleAddIntegration = () => {
+    if (!canAddIntegrations) {
+      openCloudUpgrade(CLOUD_UPGRADE_FEATURE.AMAZON_S3);
+      return;
+    }
+
+    if (subscriptionOnly) {
+      openCloudUpgrade(PAID_PLAN_UPGRADE_FEATURE.S3_INTEGRATION);
+      return;
+    }
+
     setEditingIntegration(null);
     setEditMode(null); // Creation mode
     setIsModalOpen(true);
@@ -92,7 +120,7 @@ export const S3IntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -108,7 +136,7 @@ export const S3IntegrationsManager = ({
   const handleTestConnection = async (id: string) => {
     setIsTesting(id);
     try {
-      const result = await testIntegrationConnection(id);
+      const result = await executeIntegrationConnectionTest(id);
 
       if (result.success) {
         toast({
@@ -123,7 +151,7 @@ export const S3IntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -158,7 +186,7 @@ export const S3IntegrationsManager = ({
           description: result.error,
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -209,8 +237,8 @@ export const S3IntegrationsManager = ({
 
   return (
     <>
-      <CustomAlertModal
-        isOpen={isDeleteOpen}
+      <Modal
+        open={isDeleteOpen}
         onOpenChange={setIsDeleteOpen}
         title="Delete S3 Integration"
         description="This action cannot be undone. This will permanently delete your S3 integration."
@@ -243,10 +271,10 @@ export const S3IntegrationsManager = ({
             {isDeleting ? "Deleting..." : "Delete"}
           </Button>
         </div>
-      </CustomAlertModal>
+      </Modal>
 
-      <CustomAlertModal
-        isOpen={isModalOpen}
+      <Modal
+        open={isModalOpen}
         onOpenChange={setIsModalOpen}
         title={
           editMode === "configuration"
@@ -265,15 +293,23 @@ export const S3IntegrationsManager = ({
           onCancel={handleModalClose}
           editMode={editMode}
         />
-      </CustomAlertModal>
+      </Modal>
 
       <div className="flex flex-col gap-6">
         {/* Header with Add Button */}
         <div className="flex items-center justify-between">
           <div>
-            <h3 className="text-lg font-semibold">
-              Configured S3 Integrations
-            </h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-lg font-semibold">
+                Configured S3 Integrations
+              </h3>
+              {!canAddIntegrations && (
+                <PremiumBadge
+                  feature={CLOUD_UPGRADE_FEATURE.AMAZON_S3}
+                  compact
+                />
+              )}
+            </div>
             <p className="text-sm text-gray-500 dark:text-gray-300">
               {integrations.length === 0
                 ? "Not configured yet"

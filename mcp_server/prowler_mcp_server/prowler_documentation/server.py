@@ -1,57 +1,66 @@
-from typing import Any, List
+from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
+
+from prowler_mcp_server.lib.types import NonBlankStr
 from prowler_mcp_server.prowler_documentation.search_engine import (
     ProwlerDocsSearchEngine,
 )
 
 # Initialize FastMCP server
-docs_mcp_server = FastMCP("prowler-docs")
+docs_mcp_server = FastMCP("prowler-docs", mask_error_details=True)
 prowler_docs_search_engine = ProwlerDocsSearchEngine()
 
 
-@docs_mcp_server.tool()
+@docs_mcp_server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
 def search(
-    query: str,
-    page_size: int = 5,
-) -> List[dict[str, Any]]:
-    """
-    Search in Prowler documentation.
+    term: NonBlankStr = Field(
+        description="The term to search for in the documentation"
+    ),
+    page_size: int = Field(
+        5,
+        description="Number of top results to return. It must be between 1 and 20.",
+        ge=1,
+        le=20,
+    ),
+) -> list[dict[str, Any]]:
+    """Search in Prowler documentation.
 
     This tool searches through the official Prowler documentation
-    to find relevant information about security checks, cloud providers,
-    compliance frameworks, and usage instructions.
+    to find relevant information about everything related to Prowler.
 
-    Uses fulltext search to find the most relevant documentation pages
-    based on your query.
-
-    Args:
-        query: The search query
-        page_size: Number of top results to return (default: 5)
+    A result is one section of a documentation page, not the page itself: its
+    'excerpt' is that section alone. Read the whole page with
+    `prowler_docs_get_document`, passing the result's 'path'.
 
     Returns:
-        List of search results with highlights showing matched terms (in <mark><b> tags)
+        List of matching documentation sections, most relevant first
     """
-    return prowler_docs_search_engine.search(query, page_size)
+    return prowler_docs_search_engine.search(term, page_size)  # type: ignore In the hint we cannot put SearchResult type because JSON API MCP Generator cannot handle Pydantic models yet
 
 
-@docs_mcp_server.tool()
+@docs_mcp_server.tool(annotations={"readOnlyHint": True, "destructiveHint": False})
 def get_document(
-    doc_path: str,
-) -> str:
-    """
-    Retrieve the full content of a Prowler documentation file.
+    doc_path: NonBlankStr = Field(
+        description="Path to the documentation file to retrieve. It is the same as the 'path' field of the search results. Use `prowler_docs_search` to find the path first."
+    ),
+) -> dict[str, str]:
+    """Retrieve the full content of a Prowler documentation file.
 
     Use this after searching to get the complete content of a specific
     documentation file.
 
-    Args:
-        doc_path: Path to the documentation file. It is the same as the "path" field of the search results.
-
     Returns:
-        Full content of the documentation file
+        Full content of the documentation file in markdown format.
     """
-    content = prowler_docs_search_engine.get_document(doc_path)
+    content: str | None = prowler_docs_search_engine.get_document(doc_path)
     if content is None:
-        raise ValueError(f"Document not found: {doc_path}")
-    return content
+        # No `from`: this names the path asked for and the tool that produces a
+        # valid one, neither of which the shared classifier can know.
+        raise ToolError(
+            f"The Prowler documentation has no page at '{doc_path}'. Use "
+            "prowler_docs_search and pass the 'path' field of a result verbatim."
+        )
+    return {"content": content}

@@ -1,100 +1,58 @@
 "use client";
 
-import { Select, SelectItem } from "@heroui/select";
-import { zodResolver } from "@hookform/resolvers/zod";
 import { SaveIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { Controller, useForm } from "react-hook-form";
-import * as z from "zod";
+import { Controller } from "react-hook-form";
 
-import { sendInvite } from "@/actions/invitations/invitation";
 import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomInput } from "@/components/ui/custom";
-import { Form } from "@/components/ui/form";
-import { ApiError } from "@/types";
+import { CustomInput } from "@/components/shadcn/custom";
+import { Form } from "@/components/shadcn/form";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/shadcn/select/select";
+import type { InvitationRoleOption } from "@/types/invitations";
 
-const sendInvitationFormSchema = z.object({
-  email: z.email({ error: "Please enter a valid email" }),
-  roleId: z.string().min(1, "Role is required"),
-});
+import { useSendInvitation } from "./use-send-invitation";
 
-export type FormValues = z.infer<typeof sendInvitationFormSchema>;
+interface SendInvitationFormProps {
+  roles: InvitationRoleOption[];
+  defaultRole?: string;
+  isSelectorDisabled: boolean;
+  // Where the invitation was sent from, forwarded to the API as `?source=`
+  // so the origin can be told apart (e.g. the add-provider wizard).
+  source?: string;
+  // Replaces the default navigation to the invitation details page.
+  onSuccess?: (invitationId: string) => void;
+}
 
 export const SendInvitationForm = ({
   roles = [],
   defaultRole = "admin",
   isSelectorDisabled = false,
-}: {
-  roles: Array<{ id: string; name: string }>;
-  defaultRole?: string;
-  isSelectorDisabled: boolean;
-}) => {
-  const { toast } = useToast();
+  source,
+  onSuccess,
+}: SendInvitationFormProps) => {
   const router = useRouter();
 
-  const form = useForm<FormValues>({
-    resolver: zodResolver(sendInvitationFormSchema),
-    defaultValues: {
-      email: "",
-      roleId: isSelectorDisabled ? defaultRole : "",
+  const { form, onSubmit, isSubmitting } = useSendInvitation({
+    source,
+    defaultRoleId: isSelectorDisabled ? defaultRole : "",
+    onSuccess: (invitation) => {
+      if (onSuccess) {
+        onSuccess(invitation.id);
+        return;
+      }
+      router.push(`/invitations/check-details/?id=${invitation.id}`);
     },
   });
 
-  const isLoading = form.formState.isSubmitting;
-
-  const onSubmitClient = async (values: FormValues) => {
-    const formData = new FormData();
-    formData.append("email", values.email);
-    formData.append("role", values.roleId);
-
-    try {
-      const data = await sendInvite(formData);
-
-      if (data?.errors && data.errors.length > 0) {
-        data.errors.forEach((error: ApiError) => {
-          const errorMessage = error.detail;
-          const pointer = error.source?.pointer;
-          switch (pointer) {
-            case "/data/attributes/email":
-              form.setError("email", {
-                type: "server",
-                message: errorMessage,
-              });
-              break;
-            case "/data/relationships/roles":
-              form.setError("roleId", {
-                type: "server",
-                message: errorMessage,
-              });
-              break;
-            default:
-              toast({
-                variant: "destructive",
-                title: "Oops! Something went wrong",
-                description: errorMessage,
-              });
-          }
-        });
-      } else {
-        const invitationId = data?.data?.id || "";
-        router.push(`/invitations/check-details/?id=${invitationId}`);
-      }
-    } catch (error) {
-      toast({
-        variant: "destructive",
-        title: "Error",
-        description: "An unexpected error occurred. Please try again.",
-      });
-    }
-  };
-
   return (
     <Form {...form}>
-      <form
-        onSubmit={form.handleSubmit(onSubmitClient)}
-        className="flex flex-col gap-4"
-      >
+      <form onSubmit={onSubmit} className="flex flex-col gap-4">
         {/* Email Field */}
         <CustomInput
           control={form.control}
@@ -111,35 +69,33 @@ export const SendInvitationForm = ({
           name="roleId"
           control={form.control}
           render={({ field }) => (
-            <>
+            <div className="flex flex-col gap-1.5">
               <Select
-                {...field}
-                label="Role"
-                placeholder="Select a role"
-                classNames={{
-                  selectorIcon: "right-2",
-                }}
-                variant="flat"
-                isDisabled={isSelectorDisabled}
-                selectedKeys={[field.value]}
-                onSelectionChange={(selected) =>
-                  field.onChange(selected?.currentKey || "")
-                }
+                value={field.value || undefined}
+                onValueChange={field.onChange}
+                disabled={isSelectorDisabled}
               >
-                {isSelectorDisabled ? (
-                  <SelectItem key={defaultRole}>{defaultRole}</SelectItem>
-                ) : (
-                  roles.map((role) => (
-                    <SelectItem key={role.id}>{role.name}</SelectItem>
-                  ))
-                )}
+                <SelectTrigger aria-label="Select a role">
+                  <SelectValue placeholder="Select a role" />
+                </SelectTrigger>
+                <SelectContent>
+                  {isSelectorDisabled ? (
+                    <SelectItem value={defaultRole}>{defaultRole}</SelectItem>
+                  ) : (
+                    roles.map((role) => (
+                      <SelectItem key={role.id} value={role.id}>
+                        {role.name}
+                      </SelectItem>
+                    ))
+                  )}
+                </SelectContent>
               </Select>
               {form.formState.errors.roleId && (
                 <p className="text-text-error mt-2 text-sm">
                   {form.formState.errors.roleId.message}
                 </p>
               )}
-            </>
+            </div>
           )}
         />
 
@@ -150,9 +106,9 @@ export const SendInvitationForm = ({
             className="w-1/2"
             variant="default"
             size="lg"
-            disabled={isLoading}
+            disabled={isSubmitting}
           >
-            {isLoading ? (
+            {isSubmitting ? (
               <>Loading</>
             ) : (
               <>

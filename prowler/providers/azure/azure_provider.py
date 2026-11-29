@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 from argparse import ArgumentTypeError
@@ -15,9 +16,16 @@ from azure.identity import (
     DefaultAzureCredential,
     InteractiveBrowserCredential,
 )
+from azure.mgmt.resource import ResourceManagementClient
 from azure.mgmt.subscription import SubscriptionClient
 from colorama import Fore, Style
+from kiota_authentication_azure.azure_identity_authentication_provider import (
+    AzureIdentityAuthenticationProvider,
+)
 from msgraph import GraphServiceClient
+from msgraph.graph_request_adapter import GraphRequestAdapter
+from msgraph.graph_request_adapter import options as graph_client_options
+from msgraph_core import GraphClientFactory
 
 from prowler.config.config import (
     default_config_file_path,
@@ -54,7 +62,10 @@ from prowler.providers.azure.exceptions.exceptions import (
 )
 from prowler.providers.azure.lib.arguments.arguments import validate_azure_region
 from prowler.providers.azure.lib.mutelist.mutelist import AzureMutelist
-from prowler.providers.azure.lib.regions.regions import get_regions_config
+from prowler.providers.azure.lib.regions.regions import (
+    AZURE_CUSTOM_CLOUD,
+    get_regions_config,
+)
 from prowler.providers.azure.models import AzureIdentityInfo, AzureRegionConfig
 from prowler.providers.common.models import Audit_Metadata, Connection
 from prowler.providers.common.provider import Provider
@@ -96,12 +107,14 @@ class AzureProvider(Provider):
     """
 
     _type: str = "azure"
+    sdk_only: bool = False
     _session: DefaultAzureCredential
     _identity: AzureIdentityInfo
     _audit_config: dict
     _region_config: AzureRegionConfig
     _locations: dict
     _mutelist: AzureMutelist
+    _resource_groups: dict[str, list[str]]
     # TODO: this is not optional, enforce for all providers
     audit_metadata: Audit_Metadata
 
@@ -121,6 +134,8 @@ class AzureProvider(Provider):
         mutelist_content: dict = None,
         client_id: str = None,
         client_secret: str = None,
+        resource_groups: list = [],
+        region_endpoints: dict = None,
     ):
         """
         Initializes the Azure provider.
@@ -140,6 +155,8 @@ class AzureProvider(Provider):
             mutelist_content (dict): The mutelist content.
             client_id (str): The Azure client ID.
             client_secret (str): The Azure client secret.
+            resource_groups (list): List of resource group names.
+            region_endpoints (dict): Endpoints of the cloud when region is AzureCustom.
 
         Returns:
             None
@@ -204,7 +221,18 @@ class AzureProvider(Provider):
                 ...     managed_identity_auth=False,
                 ...     region="AzureUSGovernment",
                 ... )
-            - Subscriptions: rowler is multisubscription, which means that is going to scan all the subscriptions is able to list. If you only assign permissions to one subscription, it is going to scan a single one.
+              For a cloud Prowler has no built-in entry for, use the AzureCustom region and pass its endpoints. The logs endpoint is optional.
+                >>> AzureProvider(
+                ...     sp_env_auth=True,
+                ...     region="AzureCustom",
+                ...     region_endpoints={
+                ...         "authority_host": "login.example.com",
+                ...         "resource_manager": "https://management.example.com",
+                ...         "graph": "https://graph.example.com",
+                ...         "logs": "https://api.loganalytics.example.com",
+                ...     },
+                ... )
+            - Subscriptions: Prowler is multisubscription, which means that is going to scan all the subscriptions is able to list. If you only assign permissions to one subscription, it is going to scan a single one.
               Prowler also allows you to specify the subscriptions you want to scan by passing a list of subscription IDs.
                 >>> AzureProvider(
                 ...     az_cli_auth=False,
@@ -213,9 +241,17 @@ class AzureProvider(Provider):
                 ...     managed_identity_auth=False,
                 ...     subscription_ids=["XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX", "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"],
                 ... )
+            - Resource Groups: Prowler allows you to narrow the scan to specific resource groups.
+                >>> AzureProvider(
+                ...     az_cli_auth=True,
+                ...     resource_groups=["rg-production", "rg-staging"],
+                ... )
 
         """
         logger.info("Setting Azure provider ...")
+
+        # Mute HPACK library logs to prevent token leakage in debug mode
+        logging.getLogger("hpack").setLevel(logging.CRITICAL)
 
         logger.info("Checking if any credentials mode is set ...")
 
@@ -231,13 +267,16 @@ class AzureProvider(Provider):
         )
 
         logger.info("Checking if region is different than default one")
-        self._region_config = self.setup_region_config(region)
+        self._region_config = self.setup_region_config(region, region_endpoints)
 
         # Get the dict from the static credentials
         azure_credentials = None
         if tenant_id and client_id and client_secret:
             azure_credentials = self.validate_static_credentials(
-                tenant_id=tenant_id, client_id=client_id, client_secret=client_secret
+                tenant_id=tenant_id,
+                client_id=client_id,
+                client_secret=client_secret,
+                region_config=self._region_config,
             )
 
         # Set up the Azure session
@@ -263,6 +302,8 @@ class AzureProvider(Provider):
 
         # TODO: should we keep this here or within the identity?
         self._locations = self.get_locations()
+
+        self._resource_groups = self.validate_resource_groups(resource_groups)
 
         # Audit Config
         if config_content:
@@ -329,6 +370,11 @@ class AzureProvider(Provider):
         """Mutelist object associated with this Azure provider."""
         return self._mutelist
 
+    @property
+    def resource_groups(self) -> dict[str, list[str]]:
+        """Mapping of subscription ID to the list of resource groups to scan within it."""
+        return self._resource_groups
+
     # TODO: this should be moved to the argparse, if not we need to enforce it from the Provider
     # previously was using the AzureException
     @staticmethod
@@ -386,12 +432,14 @@ class AzureProvider(Provider):
                 )
 
     @staticmethod
-    def setup_region_config(region):
+    def setup_region_config(region, region_endpoints: dict = None):
         """
         Sets up the region configuration for the Azure provider.
 
         Args:
             region (str): The name of the region.
+            region_endpoints (dict): Endpoints of the cloud when region is AzureCustom:
+                authority_host, resource_manager and graph are required, logs is optional.
 
         Returns:
             AzureRegionConfig: The region configuration object.
@@ -399,13 +447,16 @@ class AzureProvider(Provider):
         """
         try:
             validate_azure_region(region)
-            config = get_regions_config(region)
+            config = get_regions_config(region, region_endpoints)
 
             return AzureRegionConfig(
                 name=region,
                 authority=config["authority"],
                 base_url=config["base_url"],
                 credential_scopes=config["credential_scopes"],
+                graph_host=config["graph_host"],
+                graph_scope=config["graph_scope"],
+                logs_endpoint=config["logs_endpoint"],
             )
         except ArgumentTypeError as validation_error:
             logger.error(
@@ -424,11 +475,45 @@ class AzureProvider(Provider):
                 original_exception=error,
             )
 
+    @staticmethod
+    def build_graph_request_adapter(
+        credentials: Union[
+            DefaultAzureCredential, ClientSecretCredential, InteractiveBrowserCredential
+        ],
+        region_config: AzureRegionConfig,
+    ) -> GraphRequestAdapter:
+        """
+        Builds a Microsoft Graph request adapter bound to the region's Graph endpoint.
+
+        GraphServiceClient(credentials, scopes=...) only customises the OAuth
+        scope; the underlying httpx client's base URL stays at
+        graph.microsoft.com. For sovereign clouds the HTTP transport must also
+        point at the per-cloud host.
+
+        The Graph SDK only applies its default middleware options, including the
+        rewrite of client.me requests to /me, to the HTTP client it creates
+        itself, so they must be passed explicitly here.
+
+        Args:
+            credentials (Union[DefaultAzureCredential, ClientSecretCredential, InteractiveBrowserCredential]): The Azure credentials used to request Graph tokens.
+            region_config (AzureRegionConfig): The region configuration providing the Graph host and scope.
+
+        Returns:
+            GraphRequestAdapter: The request adapter to pass to GraphServiceClient.
+        """
+        auth_provider = AzureIdentityAuthenticationProvider(
+            credentials, scopes=[region_config.graph_scope]
+        )
+        http_client = GraphClientFactory.create_with_default_middleware(
+            host=region_config.graph_host, options=graph_client_options
+        )
+        return GraphRequestAdapter(auth_provider, client=http_client)
+
     def print_credentials(self):
         """Azure credentials information.
 
         This method prints the Azure Tenant Domain, Azure Tenant ID, Azure Region,
-        Azure Subscriptions, Azure Identity Type, and Azure Identity ID.
+        Azure Subscriptions, Azure Resource Groups, Azure Identity Type, and Azure Identity ID.
 
         Args:
             None
@@ -437,13 +522,14 @@ class AzureProvider(Provider):
             None
         """
         printed_subscriptions = []
-        for key, value in self._identity.subscriptions.items():
-            intermediate = key + ": " + value
+        for subscription_id, display_name in self._identity.subscriptions.items():
+            intermediate = display_name + ": " + subscription_id
             printed_subscriptions.append(intermediate)
         report_lines = [
             f"Azure Tenant Domain: {Fore.YELLOW}{self._identity.tenant_domain}{Style.RESET_ALL} Azure Tenant ID: {Fore.YELLOW}{self._identity.tenant_ids[0]}{Style.RESET_ALL}",
             f"Azure Region: {Fore.YELLOW}{self.region_config.name}{Style.RESET_ALL}",
             f"Azure Subscriptions: {Fore.YELLOW}{printed_subscriptions}{Style.RESET_ALL}",
+            f"Azure Resource Groups: {Fore.YELLOW}{sorted({rg for rgs in self._resource_groups.values() for rg in rgs}) if any(self._resource_groups.values()) else ('NONE (no matching resource groups found)' if self._resource_groups else 'ALL')}{Style.RESET_ALL}",
             f"Azure Identity Type: {Fore.YELLOW}{self._identity.identity_type}{Style.RESET_ALL} Azure Identity ID: {Fore.YELLOW}{self._identity.identity_id}{Style.RESET_ALL}",
         ]
         report_title = (
@@ -486,6 +572,14 @@ class AzureProvider(Provider):
             Exception: If failed to retrieve Azure credentials.
 
         """
+        # MSAL validates an authority it does not know against the public cloud,
+        # which a custom cloud may not reach
+        custom_cloud_kwargs = {}
+        authority = region_config.authority
+        if region_config.name == AZURE_CUSTOM_CLOUD:
+            custom_cloud_kwargs = {"disable_instance_discovery": True}
+            # azure-identity only accepts a host with a port as an https:// URL
+            authority = f"https://{authority}"
         # Browser auth creds cannot be set with DefaultAzureCredentials()
         if not browser_auth:
             if sp_env_auth:
@@ -503,6 +597,8 @@ class AzureProvider(Provider):
                             tenant_id=azure_credentials["tenant_id"],
                             client_id=azure_credentials["client_id"],
                             client_secret=azure_credentials["client_secret"],
+                            authority=authority,
+                            **custom_cloud_kwargs,
                         )
                         return credentials
                     except ClientAuthenticationError as error:
@@ -541,7 +637,8 @@ class AzureProvider(Provider):
                             # Azure Auth using PowerShell is not supported
                             exclude_powershell_credential=True,
                             # set Authority of a Microsoft Entra endpoint
-                            authority=region_config.authority,
+                            authority=authority,
+                            **custom_cloud_kwargs,
                         )
                     except ClientAuthenticationError as error:
                         logger.error(
@@ -575,7 +672,11 @@ class AzureProvider(Provider):
                 )
         else:
             try:
-                credentials = InteractiveBrowserCredential(tenant_id=tenant_id)
+                credentials = InteractiveBrowserCredential(
+                    tenant_id=tenant_id,
+                    authority=authority,
+                    **custom_cloud_kwargs,
+                )
             except Exception as error:
                 logger.critical(
                     "Failed to retrieve azure credentials using browser authentication"
@@ -601,6 +702,7 @@ class AzureProvider(Provider):
         client_id=None,
         client_secret=None,
         provider_id=None,
+        region_endpoints=None,
     ) -> Connection:
         """Test connection to Azure subscription.
 
@@ -617,6 +719,7 @@ class AzureProvider(Provider):
             client_id (str): The Azure client ID.
             client_secret (str): The Azure client secret.
             provider_id (str): The provider ID, in this case it's the Azure subscription ID.
+            region_endpoints (dict): Endpoints of the cloud when region is AzureCustom.
 
         Returns:
             bool: True if the connection is successful, False otherwise.
@@ -649,7 +752,7 @@ class AzureProvider(Provider):
                 client_id,
                 client_secret,
             )
-            region_config = AzureProvider.setup_region_config(region)
+            region_config = AzureProvider.setup_region_config(region, region_endpoints)
 
             # Get the dict from the static credentials
             azure_credentials = None
@@ -658,6 +761,7 @@ class AzureProvider(Provider):
                     tenant_id=tenant_id,
                     client_id=client_id,
                     client_secret=client_secret,
+                    region_config=region_config,
                 )
 
             # Set up the Azure session
@@ -671,7 +775,11 @@ class AzureProvider(Provider):
                 region_config,
             )
             # Create a SubscriptionClient
-            subscription_client = SubscriptionClient(credentials)
+            subscription_client = SubscriptionClient(
+                credentials,
+                base_url=region_config.base_url,
+                credential_scopes=region_config.credential_scopes,
+            )
 
             # Get info from the subscriptions
             available_subscriptions = []
@@ -891,7 +999,11 @@ class AzureProvider(Provider):
                     logger.info(
                         "Trying to retrieve tenant domain from AAD to populate identity structure ..."
                     )
-                    client = GraphServiceClient(credentials=credentials)
+                    client = GraphServiceClient(
+                        request_adapter=self.build_graph_request_adapter(
+                            credentials, self.region_config
+                        )
+                    )
 
                     domain_result = await client.domains.get()
                     for domain in getattr(domain_result, "value", []):
@@ -933,7 +1045,11 @@ class AzureProvider(Provider):
                         logger.info(
                             "Trying to retrieve user information from AAD to populate identity structure ..."
                         )
-                        client = GraphServiceClient(credentials=credentials)
+                        client = GraphServiceClient(
+                            request_adapter=self.build_graph_request_adapter(
+                                credentials, self.region_config
+                            )
+                        )
 
                         me = await client.me.get()
                         if me:
@@ -945,7 +1061,7 @@ class AzureProvider(Provider):
                             f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}] -- {error}"
                         )
 
-            asyncio.get_event_loop().run_until_complete(get_azure_identity())
+            asyncio.run(get_azure_identity())
 
         # Managed identities only can be assigned resource, resource group and subscription scope permissions
         elif managed_identity_auth:
@@ -965,19 +1081,30 @@ class AzureProvider(Provider):
             )
             if not subscription_ids:
                 logger.info("Scanning all the Azure subscriptions...")
-                for subscription in subscriptions_client.subscriptions.list():
-                    # TODO: get tags or labels
-                    # TODO: fill with AzureSubscription
-                    identity.subscriptions.update(
-                        {subscription.display_name: subscription.subscription_id}
-                    )
+                # TODO: get tags or labels
+                # TODO: fill with AzureSubscription
+                subscription_pairs = [
+                    (subscription.display_name, subscription.subscription_id)
+                    for subscription in subscriptions_client.subscriptions.list()
+                ]
             else:
                 logger.info("Scanning the subscriptions passed as argument ...")
-                for id in subscription_ids:
-                    subscription = subscriptions_client.subscriptions.get(
-                        subscription_id=id
+                subscription_pairs = [
+                    (
+                        subscriptions_client.subscriptions.get(
+                            subscription_id=id
+                        ).display_name,
+                        id,
                     )
-                    identity.subscriptions.update({subscription.display_name: id})
+                    for id in subscription_ids
+                ]
+
+            # Key the subscriptions dict by subscription ID (which is
+            # guaranteed unique) and store the display name as the value.
+            # This avoids collisions when multiple subscriptions share
+            # the same display name.
+            for display_name, subscription_id in subscription_pairs:
+                identity.subscriptions[subscription_id] = display_name
 
             # If there are no subscriptions listed -> checks are not going to be run against any resource
             if not identity.subscriptions:
@@ -1013,28 +1140,32 @@ class AzureProvider(Provider):
 
         Returns:
             A dictionary containing the locations available for each subscription. The dictionary
-            has subscription display names as keys and lists of location names as values.
+            has subscription IDs as keys and lists of location names as values.
 
         Examples:
             >>> provider = AzureProvider(...)
             >>> provider.get_locations()
             {
-                'Subscription 1': ['eastus', 'eastus2', 'westus', 'westus2'],
-                'Subscription 2': ['eastus', 'eastus2', 'westus', 'westus2']
+                'sub-id-1': ['eastus', 'eastus2', 'westus', 'westus2'],
+                'sub-id-2': ['eastus', 'eastus2', 'westus', 'westus2']
             }
         """
         credentials = self.session
-        subscription_client = SubscriptionClient(credentials)
+        subscription_client = SubscriptionClient(
+            credentials,
+            base_url=self.region_config.base_url,
+            credential_scopes=self.region_config.credential_scopes,
+        )
         locations = {}
 
-        for display_name, subscription_id in self._identity.subscriptions.items():
-            locations[display_name] = []
+        for subscription_id, display_name in self._identity.subscriptions.items():
+            locations[subscription_id] = []
 
             # List locations for each subscription
             for location in subscription_client.subscriptions.list_locations(
                 subscription_id
             ):
-                locations[display_name].append(location.name)
+                locations[subscription_id].append(location.name)
 
         return locations
 
@@ -1067,9 +1198,74 @@ class AzureProvider(Provider):
 
         return set(chain.from_iterable(locations.values()))
 
+    def validate_resource_groups(self, resource_groups: list) -> dict[str, list[str]]:
+        """Validate requested resource groups across Azure subscriptions.
+
+        Args:
+            resource_groups: Resource group names requested for scanning.
+
+        Returns:
+            A mapping of subscription IDs to the matching resource group names.
+
+        The matching is case-insensitive and resolved independently for each
+        subscription. If a subscription's resource groups cannot be queried, a
+        warning is logged and that subscription keeps an empty resource group
+        list so the remaining subscriptions can still be validated.
+        """
+        resource_groups = [r.strip() for r in resource_groups if r and r.strip()]
+        if not resource_groups:
+            return {}
+
+        rg_map = {
+            subscription_id: [] for subscription_id in self._identity.subscriptions
+        }
+        credentials = self.session
+
+        for subscription_id, display_name in self._identity.subscriptions.items():
+            try:
+                rg_client = ResourceManagementClient(
+                    credentials,
+                    subscription_id,
+                    base_url=self._region_config.base_url,
+                    credential_scopes=self._region_config.credential_scopes,
+                )
+                existing_rgs = {
+                    rg.name.lower(): rg.name for rg in rg_client.resource_groups.list()
+                }
+            except Exception as error:
+                logger.warning(
+                    f"Could not list resource groups for subscription '{display_name}' "
+                    f"({subscription_id}): {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}. "
+                    "Skipping resource group filtering for this subscription."
+                )
+                continue
+
+            for rg in resource_groups:
+                real_name = existing_rgs.get(rg.lower())
+                if real_name:
+                    rg_map[subscription_id].append(real_name)
+
+        for rg in resource_groups:
+            if not any(rg.lower() == r.lower() for rgs in rg_map.values() for r in rgs):
+                logger.warning(
+                    f"Resource group '{rg}' was not found in any subscription. "
+                    "Please check the resource group name and try again."
+                )
+
+        if not any(rgs for rgs in rg_map.values()):
+            logger.warning(
+                f"None of the provided resource groups {resource_groups} were found "
+                "in any subscription. Please check the resource group names and try again."
+            )
+
+        return rg_map
+
     @staticmethod
     def validate_static_credentials(
-        tenant_id: str = None, client_id: str = None, client_secret: str = None
+        tenant_id: str = None,
+        client_id: str = None,
+        client_secret: str = None,
+        region_config: AzureRegionConfig = None,
     ) -> dict:
         """
         Validates the static credentials for the Azure provider.
@@ -1078,6 +1274,9 @@ class AzureProvider(Provider):
             tenant_id (str): The Azure Active Directory tenant ID.
             client_id (str): The Azure client ID.
             client_secret (str): The Azure client secret.
+            region_config (AzureRegionConfig): The region configuration used to
+                build the per-cloud login endpoint and Graph scope. Defaults to
+                the public-cloud configuration when not provided.
 
         Raises:
             AzureNotValidTenantIdError: If the provided Azure Tenant ID is not valid.
@@ -1114,8 +1313,13 @@ class AzureProvider(Provider):
                 message="The provided Azure Client Secret is not valid.",
             )
 
+        if region_config is None:
+            region_config = AzureProvider.setup_region_config("AzureCloud")
+
         try:
-            AzureProvider.verify_client(tenant_id, client_id, client_secret)
+            AzureProvider.verify_client(
+                tenant_id, client_id, client_secret, region_config
+            )
             return {
                 "tenant_id": tenant_id,
                 "client_id": client_id,
@@ -1147,7 +1351,9 @@ class AzureProvider(Provider):
             )
 
     @staticmethod
-    def verify_client(tenant_id, client_id, client_secret) -> None:
+    def verify_client(
+        tenant_id, client_id, client_secret, region_config: AzureRegionConfig = None
+    ) -> None:
         """
         Verifies the Azure client credentials using the specified tenant ID, client ID, and client secret.
 
@@ -1155,6 +1361,9 @@ class AzureProvider(Provider):
             tenant_id (str): The Azure Active Directory tenant ID.
             client_id (str): The Azure client ID.
             client_secret (str): The Azure client secret.
+            region_config (AzureRegionConfig): The region configuration used to
+                build the per-cloud login endpoint and Graph scope. Defaults to
+                the public-cloud configuration when not provided.
 
         Raises:
             AzureNotValidTenantIdError: If the provided Azure Tenant ID is not valid.
@@ -1164,7 +1373,13 @@ class AzureProvider(Provider):
         Returns:
             None
         """
-        url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+        if region_config is None:
+            region_config = AzureProvider.setup_region_config("AzureCloud")
+        # `authority` is None for the public cloud and a bare host (e.g.
+        # `login.chinacloudapi.cn`) for sovereign clouds, mirroring the
+        # `AzureAuthorityHosts` constants used by azure-identity.
+        login_endpoint = region_config.authority or "login.microsoftonline.com"
+        url = f"https://{login_endpoint}/{tenant_id}/oauth2/v2.0/token"
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
@@ -1173,7 +1388,7 @@ class AzureProvider(Provider):
             "grant_type": "client_credentials",
             "client_id": client_id,
             "client_secret": client_secret,
-            "scope": "https://graph.microsoft.com/.default",
+            "scope": region_config.graph_scope,
         }
         response = requests.post(url, headers=headers, data=data).json()
         if "access_token" not in response.keys() and "error_codes" in response.keys():

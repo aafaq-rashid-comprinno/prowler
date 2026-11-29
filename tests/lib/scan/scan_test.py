@@ -5,6 +5,7 @@ from unittest import mock
 import pytest
 from mock import MagicMock, patch
 
+from prowler.lib.check.models import Severity
 from prowler.lib.scan.exceptions.exceptions import (
     ScanInvalidCategoryError,
     ScanInvalidCheckError,
@@ -27,15 +28,15 @@ finding = generate_finding_output(
     partition="aws",
     description="Description of the finding",
     risk="High",
-    related_url="http://example.com",
+    related_url="",
     remediation_recommendation_text="Recommendation text",
-    remediation_recommendation_url="http://example.com/remediation",
+    remediation_recommendation_url="https://hub.prowler.com/check/test_check",
     remediation_code_nativeiac="native-iac-code",
     remediation_code_terraform="terraform-code",
     remediation_code_other="other-code",
     remediation_code_cli="cli-code",
     compliance={"compliance_key": "compliance_value"},
-    categories=["categorya", "categoryb"],
+    categories=["encryption", "logging"],
     depends_on=["dependency"],
     related_to=["related"],
     notes="Notes about the finding",
@@ -51,7 +52,7 @@ def mock_provider():
 def mock_execute():
     with mock.patch("prowler.lib.scan.scan.execute", autospec=True) as mock_exec:
         findings = [finding]
-        mock_exec.side_effect = lambda *args, **kwargs: findings
+        mock_exec.side_effect = lambda *_args, **_kwargs: findings
         yield mock_exec
 
 
@@ -75,7 +76,7 @@ def mock_generate_output():
     with mock.patch(
         "prowler.lib.outputs.finding.Finding.generate_output", autospec=True
     ) as mock_gen_output:
-        mock_gen_output.side_effect = lambda provider, finding, output_options: finding
+        mock_gen_output.side_effect = lambda provider, finding, **_: finding
         yield mock_gen_output
 
 
@@ -233,6 +234,36 @@ class TestScan:
             assert scan.get_completed_services() == set()
             assert scan.get_completed_checks() == set()
 
+    def test_init_orders_checks_by_severity_then_name(
+        mock_provider,
+    ):
+        severities = {
+            "s3_bucket_public_access": Severity.critical,
+            "accessanalyzer_enabled": Severity.low,
+            "iam_root_mfa_enabled": Severity.critical,
+            "ec2_instance_public_ip": Severity.high,
+            "cloudtrail_log_file_validation_enabled": Severity.medium,
+            "account_maintain_current_contact_details": Severity.informational,
+        }
+        mock_provider.type = "aws"
+        with mock.patch(
+            "prowler.lib.check.models.CheckMetadata.get_bulk"
+        ) as mock_get_bulk:
+            mock_get_bulk.return_value = {
+                check: MagicMock(Severity=severity, Categories=[])
+                for check, severity in severities.items()
+            }
+            scan = Scan(mock_provider, checks=list(severities))
+
+            assert scan.checks_to_execute == [
+                "iam_root_mfa_enabled",
+                "s3_bucket_public_access",
+                "ec2_instance_public_ip",
+                "cloudtrail_log_file_validation_enabled",
+                "accessanalyzer_enabled",
+                "account_maintain_current_contact_details",
+            ]
+
     def test_init_with_no_checks(
         mock_provider,
         mock_recover_checks_from_provider,
@@ -264,10 +295,10 @@ class TestScan:
     @patch("prowler.lib.scan.scan.update_checks_metadata_with_compliance")
     @patch("prowler.lib.scan.scan.Compliance.get_bulk")
     @patch("prowler.lib.scan.scan.CheckMetadata.get_bulk")
-    @patch("prowler.lib.scan.scan.import_check")
+    @patch("prowler.lib.scan.scan._resolve_check_module")
     def test_scan(
         self,
-        mock_import_check,
+        mock_resolve_check_module,
         mock_get_bulk,
         mock_compliance_get_bulk,
         mock_update_checks_metadata,
@@ -285,7 +316,7 @@ class TestScan:
         mock_check_instance.CheckTitle = "Check if IAM Access Analyzer is enabled"
         mock_check_instance.Categories = []
 
-        mock_import_check.return_value = MagicMock(
+        mock_resolve_check_module.return_value = MagicMock(
             accessanalyzer_enabled=mock_check_class
         )
 

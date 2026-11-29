@@ -1,6 +1,10 @@
+import json
 import os
-from datetime import datetime
-from typing import List
+from datetime import datetime, timezone
+from functools import lru_cache
+from importlib import resources
+from random import getrandbits
+from typing import Dict, List, Optional
 
 from py_ocsf_models.events.base_event import SeverityID, StatusID
 from py_ocsf_models.events.findings.detection_finding import (
@@ -9,18 +13,21 @@ from py_ocsf_models.events.findings.detection_finding import (
 )
 from py_ocsf_models.events.findings.finding import ActivityID, FindingInformation
 from py_ocsf_models.objects.account import Account, TypeID
+from py_ocsf_models.objects.analytic import Analytic
 from py_ocsf_models.objects.cloud import Cloud
 from py_ocsf_models.objects.group import Group
 from py_ocsf_models.objects.metadata import Metadata
+from py_ocsf_models.objects.mitre_attack import MITREAttack, Tactic, Technique
 from py_ocsf_models.objects.organization import Organization
 from py_ocsf_models.objects.product import Product
 from py_ocsf_models.objects.remediation import Remediation
 from py_ocsf_models.objects.resource_details import ResourceDetails
+from uuid6 import UUID
 
 from prowler.lib.logger import logger
 from prowler.lib.outputs.finding import Finding
 from prowler.lib.outputs.output import Output
-from prowler.lib.outputs.utils import unroll_dict_to_list
+from prowler.lib.outputs.utils import is_plain_json, unroll_dict_to_list
 
 
 class OCSF(Output):
@@ -51,7 +58,19 @@ class OCSF(Output):
             findings (List[Finding]): a list of Finding objects
         """
         try:
+            if not findings:
+                return
+
+            scan_ids_by_provider_account = {}
             for finding in findings:
+                provider = finding.metadata.Provider
+                account_uid = finding.account_uid
+                scan_key = (provider, account_uid)
+                if scan_key not in scan_ids_by_provider_account:
+                    scan_ids_by_provider_account[scan_key] = _uuid7_from_timestamp(
+                        finding.timestamp
+                    )
+                scan_id = scan_ids_by_provider_account[scan_key]
                 finding_activity = ActivityID.Create
                 cloud_account_type = self.get_account_type_id_by_provider(
                     finding.metadata.Provider
@@ -68,6 +87,8 @@ class OCSF(Output):
                     activity_id=finding_activity.value,
                     activity_name=finding_activity.name,
                     finding_info=FindingInformation(
+                        analytic=_build_analytic(finding),
+                        attacks=_build_mitre_attacks(finding),
                         created_time_dt=finding.timestamp,
                         created_time=(
                             int(finding.timestamp.timestamp())
@@ -115,10 +136,10 @@ class OCSF(Output):
                                 # TODO: this should be included only if using the Cloud profile
                                 cloud_partition=finding.partition,
                                 region=finding.region,
-                                data={
-                                    "details": finding.resource_details,
-                                    "metadata": finding.resource_metadata,
-                                },
+                                data=self._sanitize_resource_data(
+                                    finding.resource_details,
+                                    finding.resource_metadata,
+                                ),
                             )
                         ]
                         if finding.metadata.Provider != "kubernetes"
@@ -129,10 +150,10 @@ class OCSF(Output):
                                 uid=finding.resource_uid,
                                 group=Group(name=finding.metadata.ServiceName),
                                 type=finding.metadata.ResourceType,
-                                data={
-                                    "details": finding.resource_details,
-                                    "metadata": finding.resource_metadata,
-                                },
+                                data=self._sanitize_resource_data(
+                                    finding.resource_details,
+                                    finding.resource_metadata,
+                                ),
                                 namespace=finding.region.replace("namespace: ", ""),
                             )
                         ]
@@ -162,6 +183,9 @@ class OCSF(Output):
                         "additional_urls": finding.metadata.AdditionalURLs,
                         "notes": finding.metadata.Notes,
                         "compliance": finding.compliance,
+                        "scan_id": str(scan_id),
+                        "provider_uid": finding.provider_uid or finding.account_uid,
+                        "provider": finding.provider,
                     },
                 )
                 if finding.provider != "kubernetes":
@@ -176,7 +200,8 @@ class OCSF(Output):
                         org=Organization(
                             uid=finding.account_organization_uid,
                             name=finding.account_organization_name,
-                            # TODO: add the org unit id and name
+                            ou_uid=finding.account_ou_uid,
+                            ou_name=finding.account_ou_name,
                         ),
                         provider=finding.provider,
                         region=finding.region,
@@ -194,32 +219,84 @@ class OCSF(Output):
             if (
                 getattr(self, "_file_descriptor", None)
                 and not self._file_descriptor.closed
-                and self._data
             ):
-                if self._file_descriptor.tell() == 0:
+                if self._data and self._file_descriptor.tell() == 0:
                     self._file_descriptor.write("[")
                 for finding in self._data:
                     try:
-                        self._file_descriptor.write(
-                            finding.json(exclude_none=True, indent=4)
-                        )
+                        if hasattr(finding, "model_dump_json"):
+                            json_output = finding.model_dump_json(
+                                exclude_none=True, indent=4
+                            )
+                        else:
+                            json_output = finding.json(exclude_none=True, indent=4)
+                        self._file_descriptor.write(json_output)
                         self._file_descriptor.write(",")
+                    except OSError:
+                        # I/O errors (e.g. ENOSPC) are not recoverable per finding:
+                        # fail fast instead of logging once per finding.
+                        raise
                     except Exception as error:
                         logger.error(
                             f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                         )
                 if self.close_file or self._from_cli:
-                    if self._file_descriptor.tell() != 1:
-                        self._file_descriptor.seek(
-                            self._file_descriptor.tell() - 1, os.SEEK_SET
-                        )
-                    self._file_descriptor.truncate()
-                    self._file_descriptor.write("]")
+                    if self._file_descriptor.tell() > 0:
+                        if self._file_descriptor.tell() != 1:
+                            self._file_descriptor.seek(
+                                self._file_descriptor.tell() - 1, os.SEEK_SET
+                            )
+                        self._file_descriptor.truncate()
+                        self._file_descriptor.write("]")
                     self._file_descriptor.close()
+        except OSError:
+            # Propagate unrecoverable I/O errors (e.g. ENOSPC) so the caller can
+            # fail fast instead of producing a corrupt output file.
+            raise
         except Exception as error:
             logger.error(
                 f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
+
+    @staticmethod
+    def _sanitize_resource_data(resource_details: str, resource_metadata: dict) -> dict:
+        """Ensures resource data is JSON-serializable.
+
+        The resource_metadata dict may contain non-serializable objects
+        (e.g., Pydantic models passed as raw dicts with model values)
+        from service resource conversion. This method converts them to
+        plain dicts and roundtrips through JSON to guarantee serializability.
+        """
+
+        def _make_serializable(obj):
+            if hasattr(obj, "model_dump") and callable(obj.model_dump):
+                return _make_serializable(obj.model_dump())
+            if hasattr(obj, "dict") and callable(obj.dict):
+                return _make_serializable(obj.dict())
+            if isinstance(obj, dict):
+                return {str(k): _make_serializable(v) for k, v in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return [_make_serializable(v) for v in obj]
+            return obj
+
+        if is_plain_json(resource_metadata):
+            return {
+                "details": resource_details,
+                "metadata": resource_metadata,
+            }
+
+        try:
+            converted = _make_serializable(resource_metadata)
+            sanitized_metadata = json.loads(json.dumps(converted, default=str))
+        except (TypeError, ValueError) as error:
+            logger.warning(
+                f"Failed to serialize resource metadata, defaulting to empty: {error}"
+            )
+            sanitized_metadata = {}
+        return {
+            "details": resource_details,
+            "metadata": sanitized_metadata,
+        }
 
     @staticmethod
     def get_account_type_id_by_provider(provider: str) -> TypeID:
@@ -256,3 +333,114 @@ class OCSF(Output):
         if muted:
             status_id = StatusID.Suppressed
         return status_id
+
+
+def _build_analytic(finding: Finding) -> Analytic:
+    """Build an OCSF Analytic object for the Prowler check.
+
+    Args:
+        finding (Finding): Finding generated by a Prowler check.
+
+    Returns:
+        Analytic: OCSF Analytic describing the check that generated the finding.
+    """
+    return Analytic(
+        name=finding.metadata.CheckTitle,
+        uid=finding.metadata.CheckID,
+        type_id=1,
+        type="Rule",
+        category=finding.metadata.ServiceName,
+    )
+
+
+@lru_cache(maxsize=None)
+def _load_mitre_technique_map(provider: str) -> Dict[str, dict]:
+    """Load and cache MITRE ATT&CK techniques for a provider."""
+    try:
+        mitre_file = (
+            resources.files("prowler.compliance")
+            .joinpath(provider)
+            .joinpath(f"mitre_attack_{provider}.json")
+        )
+        if not mitre_file.is_file():
+            logger.debug(
+                f"MITRE ATT&CK catalog is not available for provider {provider}"
+            )
+            return {}
+
+        with mitre_file.open(encoding="utf-8") as file:
+            data = json.load(file)
+        return {
+            requirement["Id"]: requirement
+            for requirement in data.get("Requirements", [])
+        }
+    except Exception as error:
+        logger.error(
+            f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+        )
+        return {}
+
+
+def _build_mitre_attacks(finding: Finding) -> Optional[List[MITREAttack]]:
+    """Build OCSF MITREAttack objects from finding compliance technique IDs.
+
+    Args:
+        finding (Finding): Finding with MITRE ATT&CK compliance technique IDs.
+
+    Returns:
+        Optional[List[MITREAttack]]: MITRE attacks for known provider techniques,
+            or None when none can be built.
+    """
+    technique_ids = finding.compliance.get("MITRE-ATTACK", [])
+    if not technique_ids:
+        return None
+
+    technique_map = _load_mitre_technique_map(finding.provider)
+    attacks = []
+    for technique_id in technique_ids:
+        requirement = technique_map.get(technique_id)
+        if not requirement:
+            continue
+        technique_name = requirement.get("Name")
+        if not technique_name:
+            logger.warning(
+                f"Skipping MITRE ATT&CK technique {technique_id} for provider {finding.provider}: missing Name"
+            )
+            continue
+        technique = Technique(
+            uid=technique_id,
+            name=technique_name,
+            src_url=requirement.get("TechniqueURL"),
+        )
+        for tactic_name in requirement.get("Tactics", []):
+            attacks.append(
+                MITREAttack(
+                    technique=technique,
+                    tactic=Tactic(name=tactic_name),
+                )
+            )
+
+    return attacks or None
+
+
+# NOTE: Copied from api/src/backend/api/uuid_utils.py (datetime_to_uuid7)
+# Adapted to accept datetime/epoch inputs.
+def _uuid7_from_timestamp(value) -> UUID:
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        dt = datetime.fromtimestamp(int(value), tz=timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    timestamp_ms = int(dt.timestamp() * 1000) & 0xFFFFFFFFFFFF
+    rand_seq = getrandbits(12)
+    rand_node = getrandbits(62)
+
+    uuid_int = timestamp_ms << 80
+    uuid_int |= 0x7 << 76
+    uuid_int |= rand_seq << 64
+    uuid_int |= 0x2 << 62
+    uuid_int |= rand_node
+
+    return UUID(int=uuid_int)

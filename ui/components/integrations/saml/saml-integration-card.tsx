@@ -1,22 +1,35 @@
 "use client";
 
-import { CheckIcon, Trash2Icon } from "lucide-react";
+import { Trash2Icon } from "lucide-react";
 import { useState } from "react";
 
 import { deleteSamlConfig } from "@/actions/integrations";
-import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomAlertModal } from "@/components/ui/custom";
-import { CustomLink } from "@/components/ui/custom/custom-link";
+import {
+  Badge,
+  Button,
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  useToast,
+} from "@/components/shadcn";
+import { CustomLink } from "@/components/shadcn/custom/custom-link";
+import { Modal } from "@/components/shadcn/modal";
+import type { SamlConfiguration } from "@/types/saml";
 
-import { Card, CardContent, CardHeader } from "../../shadcn";
 import { SamlConfigForm } from "./saml-config-form";
 
-export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
+export const SamlIntegrationCard = ({
+  samlConfig,
+}: {
+  samlConfig?: SamlConfiguration;
+}) => {
   const [isSamlModalOpen, setIsSamlModalOpen] = useState(false);
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const { toast } = useToast();
   const id = samlConfig?.id;
+  const statusLabel = id ? "Enabled" : "Disabled";
 
   const handleRemoveSaml = async () => {
     if (!id) return;
@@ -30,6 +43,7 @@ export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
           title: "SAML configuration removed",
           description: result.success,
         });
+        setIsDeleteModalOpen(false);
       } else if (result.errors?.general) {
         toast({
           variant: "destructive",
@@ -37,7 +51,7 @@ export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
           description: result.errors.general,
         });
       }
-    } catch (error) {
+    } catch {
       toast({
         variant: "destructive",
         title: "Error",
@@ -50,8 +64,9 @@ export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
 
   return (
     <>
-      <CustomAlertModal
-        isOpen={isSamlModalOpen}
+      {/* Configure SAML Modal */}
+      <Modal
+        open={isSamlModalOpen}
         onOpenChange={setIsSamlModalOpen}
         title="Configure SAML SSO"
       >
@@ -59,15 +74,48 @@ export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
           setIsOpen={setIsSamlModalOpen}
           samlConfig={samlConfig}
         />
-      </CustomAlertModal>
+      </Modal>
 
-      <Card variant="base" padding="lg">
+      {/* Delete Confirmation Modal */}
+      <Modal
+        open={isDeleteModalOpen}
+        onOpenChange={setIsDeleteModalOpen}
+        title="Remove SAML Configuration"
+        size="md"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="text-text-neutral-secondary text-sm">
+            Are you sure you want to remove the SAML SSO configuration? Users
+            will no longer be able to sign in using SAML.
+          </p>
+          <div className="flex w-full justify-end gap-4">
+            <Button
+              type="button"
+              variant="ghost"
+              size="lg"
+              onClick={() => setIsDeleteModalOpen(false)}
+              disabled={isDeleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="lg"
+              disabled={isDeleting}
+              onClick={handleRemoveSaml}
+            >
+              <Trash2Icon className="size-4" />
+              {isDeleting ? "Removing..." : "Remove"}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Card variant="inner" padding="none" className="gap-4 p-4 md:p-5">
         <CardHeader>
           <div className="flex flex-col gap-1">
-            <div className="flex items-center gap-2">
-              <h4 className="text-lg font-bold">SAML SSO Integration</h4>
-              {id && <CheckIcon className="text-button-primary" size={20} />}
-            </div>
+            <h4 className="text-lg font-bold">SAML SSO Integration</h4>
             <p className="text-xs text-gray-500">
               {id ? (
                 "SAML Single Sign-On is enabled for this organization"
@@ -81,31 +129,25 @@ export const SamlIntegrationCard = ({ samlConfig }: { samlConfig?: any }) => {
               )}
             </p>
           </div>
+          <CardAction className="pt-2">
+            <Badge variant={id ? "success" : "outline"}>{statusLabel}</Badge>
+          </CardAction>
         </CardHeader>
         <CardContent>
-          <div className="flex items-center justify-between">
-            <div className="text-sm">
-              <span className="font-medium">Status: </span>
-              <span className={id ? "text-button-primary" : "text-gray-500"}>
-                {id ? "Enabled" : "Disabled"}
-              </span>
-            </div>
-            <div className="flex gap-2">
-              <Button size="sm" onClick={() => setIsSamlModalOpen(true)}>
-                {id ? "Update" : "Enable"}
+          <div className="flex justify-end gap-2">
+            <Button size="sm" onClick={() => setIsSamlModalOpen(true)}>
+              {id ? "Update" : "Enable"}
+            </Button>
+            {id && (
+              <Button
+                size="sm"
+                variant="destructive"
+                onClick={() => setIsDeleteModalOpen(true)}
+              >
+                <Trash2Icon size={16} />
+                Remove
               </Button>
-              {id && (
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={isDeleting}
-                  onClick={handleRemoveSaml}
-                >
-                  {!isDeleting && <Trash2Icon size={16} />}
-                  {isDeleting ? "Removing..." : "Remove"}
-                </Button>
-              )}
-            </div>
+            )}
           </div>
         </CardContent>
       </Card>

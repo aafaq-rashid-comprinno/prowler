@@ -1,6 +1,5 @@
 "use client";
 
-import { Divider } from "@heroui/divider";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { SaveIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -8,10 +7,10 @@ import { Controller, useForm } from "react-hook-form";
 import * as z from "zod";
 
 import { updateProviderGroup } from "@/actions/manage-groups/manage-groups";
-import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomDropdownSelection, CustomInput } from "@/components/ui/custom";
-import { Form } from "@/components/ui/form";
+import { Button, Separator, useToast } from "@/components/shadcn";
+import { CustomInput } from "@/components/shadcn/custom";
+import { Form } from "@/components/shadcn/form";
+import { EnhancedMultiSelect } from "@/components/shadcn/select/enhanced-multi-select";
 import { ApiError } from "@/types";
 
 const editGroupSchema = z.object({
@@ -129,9 +128,9 @@ export const EditGroupForm = ({
           title: "Success!",
           description: "The group was updated successfully.",
         });
-        router.push("/manage-groups");
+        router.push("/providers?tab=provider-groups");
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -176,18 +175,29 @@ export const EditGroupForm = ({
             ];
 
             return (
-              <CustomDropdownSelection
-                label="Select Providers"
-                name="providers"
-                values={combinedProviders}
-                selectedKeys={field.value?.map((p) => p.id) || []}
-                onChange={(name, selectedValues) => {
-                  const selectedProviders = combinedProviders.filter(
-                    (provider) => selectedValues.includes(provider.id),
-                  );
-                  field.onChange(selectedProviders);
-                }}
-              />
+              <div className="flex flex-col gap-2">
+                <EnhancedMultiSelect
+                  options={combinedProviders.map((provider) => ({
+                    label: provider.name,
+                    value: provider.id,
+                  }))}
+                  onValueChange={(selectedValues) => {
+                    const selectedProviders = combinedProviders.filter(
+                      (provider) => selectedValues.includes(provider.id),
+                    );
+                    field.onChange(selectedProviders);
+                  }}
+                  defaultValue={
+                    field.value?.map((provider) => provider.id) || []
+                  }
+                  placeholder="Select providers"
+                  aria-label="Select providers"
+                  searchable={true}
+                  hideSelectAll={true}
+                  emptyIndicator="No results found"
+                  resetOnDefaultValueChange={true}
+                />
+              </div>
             );
           }}
         />
@@ -197,8 +207,8 @@ export const EditGroupForm = ({
           </p>
         )}
 
-        <Divider orientation="horizontal" className="mb-2" />
-        <p className="text-small text-default-500">
+        <Separator orientation="horizontal" className="mb-2" />
+        <p className="text-text-neutral-tertiary text-sm">
           The roles associated with the group can be edited directly here or
           from the Roles page.
         </p>
@@ -216,18 +226,27 @@ export const EditGroupForm = ({
             ];
 
             return (
-              <CustomDropdownSelection
-                label="Select Roles"
-                name="roles"
-                values={combinedRoles}
-                selectedKeys={field.value?.map((r) => r.id) || []}
-                onChange={(name, selectedValues) => {
-                  const selectedRoles = combinedRoles.filter((role) =>
-                    selectedValues.includes(role.id),
-                  );
-                  field.onChange(selectedRoles);
-                }}
-              />
+              <div className="flex flex-col gap-2">
+                <EnhancedMultiSelect
+                  options={combinedRoles.map((role) => ({
+                    label: role.name,
+                    value: role.id,
+                  }))}
+                  onValueChange={(selectedValues) => {
+                    const selectedRoles = combinedRoles.filter((role) =>
+                      selectedValues.includes(role.id),
+                    );
+                    field.onChange(selectedRoles);
+                  }}
+                  defaultValue={field.value?.map((role) => role.id) || []}
+                  placeholder="Select roles"
+                  aria-label="Select roles"
+                  searchable={true}
+                  hideSelectAll={true}
+                  emptyIndicator="No results found"
+                  resetOnDefaultValueChange={true}
+                />
+              </div>
             );
           }}
         />
@@ -242,7 +261,7 @@ export const EditGroupForm = ({
             type="button"
             variant="ghost"
             onClick={() => {
-              router.push("/manage-groups");
+              router.push("/providers?tab=provider-groups");
             }}
             disabled={isLoading}
           >

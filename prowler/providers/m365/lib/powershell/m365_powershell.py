@@ -1,10 +1,18 @@
 import os
+import re
+
+from typing_extensions import override
 
 from prowler.lib.logger import logger
 from prowler.lib.powershell.powershell import PowerShellSession
 from prowler.providers.m365.exceptions.exceptions import M365CertificateCreationError
 from prowler.providers.m365.lib.jwt.jwt_decoder import decode_msal_token
-from prowler.providers.m365.models import M365Credentials, M365IdentityInfo
+from prowler.providers.m365.lib.regions.regions import get_regions_config
+from prowler.providers.m365.models import (
+    M365Credentials,
+    M365IdentityInfo,
+    M365RegionConfig,
+)
 
 
 class M365PowerShell(PowerShellSession):
@@ -31,7 +39,12 @@ class M365PowerShell(PowerShellSession):
         to be installed and available in the PowerShell environment.
     """
 
-    def __init__(self, credentials: M365Credentials, identity: M365IdentityInfo):
+    def __init__(
+        self,
+        credentials: M365Credentials,
+        identity: M365IdentityInfo,
+        region_config: M365RegionConfig = None,
+    ):
         """
         Initialize a Microsoft 365 PowerShell session.
 
@@ -41,10 +54,58 @@ class M365PowerShell(PowerShellSession):
         Args:
             credentials (M365Credentials): The Microsoft 365 credentials to use
                 for authentication.
+            region_config (M365RegionConfig): The region configuration, M365Global
+                when none is given.
         """
+        if region_config is None:
+            region_config = M365RegionConfig(
+                name="M365Global", **get_regions_config("M365Global")
+            )
+        # Every token request goes to the region's own sign-in host
+        self.token_url = f"https://{region_config.authority or 'login.microsoftonline.com'}/$tenantID/oauth2/v2.0/token"
+        self.graph_scope = region_config.credential_scopes[0]
+        self.exchange_scope = region_config.powershell["exchange_scope"]
+        # Default cloud needs no extra parameters
+        self.msal_authority = (
+            f' -Authority "https://{region_config.authority}/$tenantID"'
+            if region_config.authority
+            else ""
+        )
+        exchange_environment = region_config.powershell["exchange_environment"]
+        self.exchange_environment = (
+            f" -ExchangeEnvironmentName {exchange_environment}"
+            if exchange_environment
+            else ""
+        )
+        teams_environment = region_config.powershell["teams_environment"]
+        self.teams_environment = (
+            f" -TeamsEnvironmentName {teams_environment}" if teams_environment else ""
+        )
         super().__init__()
         self.tenant_identity = identity
         self.init_credential(credentials)
+
+    @override
+    def _process_error(self, error_result: str) -> None:
+        """
+        Process PowerShell errors with M365-specific handling.
+
+        Detects cmdlet not found errors which typically indicate missing licensing
+        (e.g., Microsoft Defender for Office 365) or insufficient permissions.
+
+        Args:
+            error_result (str): The error output from the PowerShell command.
+        """
+        if "is not recognized as a name of a cmdlet" in error_result:
+            cmdlet_match = re.search(r"'([^']+)'.*is not recognized", error_result)
+            cmdlet_name = cmdlet_match.group(1) if cmdlet_match else "Unknown"
+            logger.warning(
+                f"PowerShell cmdlet '{cmdlet_name}' is not available. "
+                f"This may indicate missing module, licensing (e.g., Microsoft Defender for Office 365) "
+                f"or insufficient permissions. Related checks will be skipped."
+            )
+        else:
+            super()._process_error(error_result)
 
     def clean_certificate_content(self, cert_content: str) -> str:
         """
@@ -79,8 +140,11 @@ class M365PowerShell(PowerShellSession):
                 authentication information.
 
         Note:
-            The credentials are sanitized to prevent command injection and
-            stored securely in the PowerShell session.
+            ``client_id`` and ``tenant_id`` are sanitized via ``sanitize()`` since
+            they are UUIDs. ``client_secret`` is assigned with a single-quoted
+            string (escaping any embedded single quote as ``''``) following
+            PowerShell best practices for literal values, so its content is taken
+            verbatim with no variable expansion or subexpression evaluation.
         """
         # Certificate Auth
         if credentials.certificate_content and credentials.client_id:
@@ -110,14 +174,21 @@ class M365PowerShell(PowerShellSession):
 
         else:
             # Application Auth
-            self.execute(f'$clientID = "{credentials.client_id}"')
-            self.execute(f'$clientSecret = "{credentials.client_secret}"')
-            self.execute(f'$tenantID = "{credentials.tenant_id}"')
+            sanitized_client_id = self.sanitize(credentials.client_id)
+            sanitized_tenant_id = self.sanitize(credentials.tenant_id)
+            self.execute(f"$clientID = '{sanitized_client_id}'")
+            # Single-quoted strings are the PowerShell convention for literals:
+            # the content is taken verbatim with no variable expansion. Escape any
+            # embedded single quote as '' and do not sanitize() so the value is
+            # preserved exactly.
+            sanitized_secret = (credentials.client_secret or "").replace("'", "''")
+            self.execute(f"$clientSecret = '{sanitized_secret}'")
+            self.execute(f"$tenantID = '{sanitized_tenant_id}'")
             self.execute(
-                '$graphtokenBody = @{ Grant_Type = "client_credentials"; Scope = "https://graph.microsoft.com/.default"; Client_Id = $clientID; Client_Secret = $clientSecret }'
+                f'$graphtokenBody = @{{ Grant_Type = "client_credentials"; Scope = "{self.graph_scope}"; Client_Id = $clientID; Client_Secret = $clientSecret }}'
             )
             self.execute(
-                '$graphToken = Invoke-RestMethod -Uri "https://login.microsoftonline.com/$tenantID/oauth2/v2.0/token" -Method POST -Body $graphtokenBody | Select-Object -ExpandProperty Access_Token'
+                f'$graphToken = Invoke-RestMethod -Uri "{self.token_url}" -Method POST -Body $graphtokenBody | Select-Object -ExpandProperty Access_Token'
             )
 
     def execute_connect(self, command: str) -> str:
@@ -142,13 +213,14 @@ class M365PowerShell(PowerShellSession):
                 '$teamstokenBody = @{ Grant_Type = "client_credentials"; Scope = "48ac35b8-9aa8-4d74-927d-1f4a14a0b239/.default"; Client_Id = $clientID; Client_Secret = $clientSecret }'
             )
             result = self.execute(
-                '$teamsToken = Invoke-RestMethod -Uri "https://login.microsoftonline.com/$tenantID/oauth2/v2.0/token" -Method POST -Body $teamstokenBody | Select-Object -ExpandProperty Access_Token'
+                f'$teamsToken = Invoke-RestMethod -Uri "{self.token_url}" -Method POST -Body $teamstokenBody | Select-Object -ExpandProperty Access_Token'
             )
             if result != "":
                 logger.error(f"Microsoft Teams connection failed: {result}")
                 return False
             self.execute_connect(
                 'Connect-MicrosoftTeams -AccessTokens @("$graphToken","$teamsToken")'
+                + self.teams_environment
             )
             return True
         except Exception as e:
@@ -161,6 +233,7 @@ class M365PowerShell(PowerShellSession):
         """Test Microsoft Teams API connection using certificate and raise exception if it fails."""
         result = self.execute_connect(
             "Connect-MicrosoftTeams -Certificate $certificate -ApplicationId $clientID -TenantId $tenantID"
+            + self.teams_environment
         )
         if self.tenant_identity.identity_id not in result:
             logger.error(f"Microsoft Teams Certificate connection failed: {result}")
@@ -171,10 +244,11 @@ class M365PowerShell(PowerShellSession):
         """Test Exchange Online API connection and raise exception if it fails."""
         try:
             self.execute(
-                '$SecureSecret = ConvertTo-SecureString "$clientSecret" -AsPlainText -Force'
+                "$SecureSecret = ConvertTo-SecureString $clientSecret -AsPlainText -Force"
             )
             self.execute(
-                '$exchangeToken = Get-MsalToken -clientID "$clientID" -tenantID "$tenantID" -clientSecret $SecureSecret -Scopes "https://outlook.office365.com/.default"'
+                f'$exchangeToken = Get-MsalToken -clientID "$clientID" -tenantID "$tenantID" -clientSecret $SecureSecret -Scopes "{self.exchange_scope}"'
+                + self.msal_authority
             )
             token = decode_msal_token(self.execute("Write-Output $exchangeToken"))
             permissions = token.get("roles", [])
@@ -185,6 +259,7 @@ class M365PowerShell(PowerShellSession):
                 return False
             self.execute_connect(
                 'Connect-ExchangeOnline -AccessToken $exchangeToken.AccessToken -Organization "$tenantID"'
+                + self.exchange_environment
             )
             return True
         except Exception as e:
@@ -197,6 +272,7 @@ class M365PowerShell(PowerShellSession):
         """Test Exchange Online API connection using certificate and raise exception if it fails."""
         result = self.execute_connect(
             "Connect-ExchangeOnline -Certificate $certificate -AppId $clientID -Organization $tenantDomain"
+            + self.exchange_environment
         )
         if "https://aka.ms/exov3-module" not in result:
             logger.error(f"Exchange Online Certificate connection failed: {result}")
@@ -290,7 +366,9 @@ class M365PowerShell(PowerShellSession):
         """
         Get Teams User Settings.
 
-        Retrieves the current Microsoft Teams user settings.
+        Retrieves the current Microsoft Teams user settings. Enum-typed properties
+        (e.g. ExternalAccessWithTrialTenants) are serialized as their string names
+        rather than numeric values.
 
         Returns:
             dict: Teams user settings in JSON format.
@@ -302,7 +380,7 @@ class M365PowerShell(PowerShellSession):
             }
         """
         return self.execute(
-            "Get-CsTenantFederationConfiguration | ConvertTo-Json -Depth 10",
+            "Get-CsTenantFederationConfiguration | ConvertTo-Json -Depth 10 -EnumsAsStrings",
             json_parse=True,
         )
 
@@ -365,6 +443,39 @@ class M365PowerShell(PowerShellSession):
         """
         return self.execute(
             "Get-MalwareFilterPolicy | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_eop_protection_policy_rule(self) -> dict:
+        """
+        Get Exchange Online Protection (EOP) preset security policy rules.
+
+        Returns:
+            dict: EOP protection policy rules in JSON format.
+        """
+        return self.execute(
+            "Get-EOPProtectionPolicyRule | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_atp_protection_policy_rule(self) -> dict:
+        """
+        Get Defender for Office 365 (ATP) preset security policy rules.
+
+        Returns:
+            dict: ATP protection policy rules in JSON format.
+        """
+        return self.execute(
+            "Get-ATPProtectionPolicyRule | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_email_tenant_settings(self) -> dict:
+        """
+        Get Defender email tenant settings.
+
+        Returns:
+            dict: Email tenant settings (e.g. EnablePriorityAccountProtection).
+        """
+        return self.execute(
+            "Get-EmailTenantSettings | ConvertTo-Json -Depth 10", json_parse=True
         )
 
     def get_malware_filter_rule(self) -> dict:
@@ -823,6 +934,178 @@ class M365PowerShell(PowerShellSession):
             "Get-SharingPolicy | ConvertTo-Json -Depth 10", json_parse=True
         )
 
+    def get_safe_attachments_policy(self) -> dict:
+        """
+        Get Safe Attachments Policy.
+
+        Retrieves the Safe Attachments policy settings for Microsoft Defender for Office 365.
+
+        Returns:
+            dict: Safe Attachments policy settings in JSON format.
+
+        Example:
+            >>> get_safe_attachments_policy()
+            {
+                "Name": "Built-In Protection Policy",
+                "Identity": "Built-In Protection Policy",
+                "Enable": true,
+                "Action": "Block",
+                "QuarantineTag": "AdminOnlyAccessPolicy"
+            }
+        """
+        return self.execute(
+            "Get-SafeAttachmentPolicy | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_safe_attachments_rule(self) -> dict:
+        """
+        Get Safe Attachments Rules.
+
+        Retrieves the Safe Attachments rules that define which users, groups,
+        and domains are targeted by Safe Attachments policies.
+
+        Returns:
+            dict: Safe Attachments rules in JSON format.
+
+        Example:
+            >>> get_safe_attachments_rule()
+            {
+                "Name": "Custom Safe Attachments Rule",
+                "SafeAttachmentPolicy": "Custom Policy",
+                "State": "Enabled",
+                "Priority": 0,
+                "SentTo": ["user@contoso.com"],
+                "SentToMemberOf": ["group@contoso.com"],
+                "RecipientDomainIs": ["contoso.com"]
+            }
+        """
+        return self.execute(
+            "Get-SafeAttachmentRule | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_advanced_threat_protection_policy(self) -> dict:
+        """
+        Get Advanced Threat Protection Policy.
+
+        Retrieves the current Advanced Threat Protection policy settings,
+        including Safe Attachments for SharePoint, OneDrive, and Teams, and Safe Documents settings.
+
+        Returns:
+            dict: Advanced Threat Protection policy settings in JSON format.
+
+        Example:
+            >>> get_advanced_threat_protection_policy()
+            {
+                "Identity": "Default",
+                "EnableATPForSPOTeamsODB": true,
+                "EnableSafeDocs": true,
+                "AllowSafeDocsOpen": false
+            }
+        """
+        return self.execute(
+            "Get-AtpPolicyForO365 | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_teams_protection_policy(self) -> dict:
+        """
+        Get Teams Protection Policy.
+
+        Retrieves the Teams protection policy settings including Zero-hour auto purge (ZAP) configuration.
+
+        Returns:
+            dict: Teams protection policy settings in JSON format.
+
+        Example:
+            >>> get_teams_protection_policy()
+            {
+                "Identity": "Teams Protection Policy",
+                "ZapEnabled": True
+            }
+        """
+        return self.execute(
+            "Get-TeamsProtectionPolicy | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_mailboxes(self) -> dict:
+        """
+        Get Exchange Online Recipient-Facing Mailboxes.
+
+        Retrieves all recipient-facing mailboxes from Exchange Online with the
+        properties needed to evaluate primary SMTP domain policy.
+
+        Returns:
+            dict: Mailbox information in JSON format.
+
+        Example:
+            >>> get_mailboxes()
+            [
+                {
+                    "Identity": "user1@contoso.com",
+                    "DisplayName": "User One",
+                    "PrimarySmtpAddress": "user1@contoso.com",
+                    "RecipientTypeDetails": "UserMailbox"
+                }
+            ]
+        """
+        return self.execute(
+            "Get-EXOMailbox -ResultSize Unlimited | Select-Object Identity, DisplayName, PrimarySmtpAddress, RecipientTypeDetails | ConvertTo-Json -Depth 10",
+            json_parse=True,
+        )
+
+    def get_shared_mailboxes(self) -> dict:
+        """
+        Get Exchange Online Shared Mailboxes.
+
+        Retrieves all shared mailboxes from Exchange Online with their external
+        directory object IDs for cross-referencing with Entra ID user accounts.
+
+        Returns:
+            dict: Shared mailbox information in JSON format.
+
+        Example:
+            >>> get_shared_mailboxes()
+            [
+                {
+                    "DisplayName": "Support Mailbox",
+                    "UserPrincipalName": "support@contoso.com",
+                    "ExternalDirectoryObjectId": "12345678-1234-1234-1234-123456789012",
+                    "Identity": "support@contoso.com"
+                }
+            ]
+        """
+        return self.execute(
+            "Get-EXOMailbox -RecipientTypeDetails SharedMailbox -ResultSize Unlimited | Select-Object DisplayName, UserPrincipalName, ExternalDirectoryObjectId, Identity | ConvertTo-Json -Depth 10",
+            json_parse=True,
+        )
+
+    def get_application_access_policies(self) -> dict:
+        """
+        Get Exchange Online Application Access Policies.
+
+        Retrieves all Exchange Online Application Access Policies.
+
+        Returns:
+            dict: Application access policies in JSON format.
+
+        Example:
+            >>> get_application_access_policies()
+            [
+                {
+                    "Identity": "Policy1",
+                    "AppId": "12345678-1234-1234-1234-123456789012",
+                    "AccessRight": "RestrictAccess",
+                    "Description": "Restrict mailbox access"
+                }
+            ]
+        """
+        # -ErrorAction SilentlyContinue: tenants with no application access
+        # policies raise a localized "object not found" error instead of
+        # returning an empty result; the error output never carries data.
+        return self.execute(
+            "Get-ApplicationAccessPolicy -ErrorAction SilentlyContinue | ConvertTo-Json -Depth 10",
+            json_parse=True,
+        )
+
     def get_user_account_status(self) -> dict:
         """
         Get User Account Status.
@@ -833,8 +1116,59 @@ class M365PowerShell(PowerShellSession):
             dict: User account status settings in JSON format.
         """
         return self.execute(
-            "$dict=@{}; Get-User -ResultSize Unlimited | ForEach-Object { $dict[$_.Id] = @{ AccountDisabled = $_.AccountDisabled } }; $dict | ConvertTo-Json -Depth 10",
+            "$dict=@{}; Get-User -ResultSize Unlimited | ForEach-Object { $dict[$_.ExternalDirectoryObjectId] = @{ AccountDisabled = $_.AccountDisabled } }; $dict | ConvertTo-Json -Depth 10",
             json_parse=True,
+        )
+
+    def get_safe_links_policy(self) -> dict:
+        """
+        Get Safe Links Policy.
+
+        Retrieves the current Safe Links policy settings for Microsoft Defender for Office 365.
+
+        Returns:
+            dict: Safe Links policy settings in JSON format.
+
+        Example:
+            >>> get_safe_links_policy()
+            {
+                "Name": "Built-In Protection Policy",
+                "Identity": "Built-In Protection Policy",
+                "EnableSafeLinksForEmail": true,
+                "EnableSafeLinksForTeams": true,
+                "EnableSafeLinksForOffice": true,
+                "TrackClicks": true,
+                "AllowClickThrough": false,
+                "ScanUrls": true,
+                "EnableForInternalSenders": true,
+                "DeliverMessageAfterScan": true,
+                "DisableUrlRewrite": false
+            }
+        """
+        return self.execute(
+            "Get-SafeLinksPolicy | ConvertTo-Json -Depth 10", json_parse=True
+        )
+
+    def get_safe_links_rule(self) -> dict:
+        """
+        Get Safe Links Rule.
+
+        Retrieves the current Safe Links rule settings for Microsoft Defender for Office 365.
+
+        Returns:
+            dict: Safe Links rule settings in JSON format.
+
+        Example:
+            >>> get_safe_links_rule()
+            {
+                "Name": "Safe Links Rule",
+                "State": "Enabled",
+                "Priority": 0,
+                "SafeLinksPolicy": "Policy Name"
+            }
+        """
+        return self.execute(
+            "Get-SafeLinksRule | ConvertTo-Json -Depth 10", json_parse=True
         )
 
 

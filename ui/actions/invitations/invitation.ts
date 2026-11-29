@@ -2,9 +2,12 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { z } from "zod";
 
 import { apiBaseUrl, getAuthHeaders } from "@/lib";
 import { handleApiError, handleApiResponse } from "@/lib/server-actions-helper";
+
+const invitationTokenSchema = z.string().min(1).max(500);
 
 export const getInvitations = async ({
   page = 1,
@@ -48,7 +51,12 @@ export const sendInvite = async (formData: FormData) => {
 
   const email = formData.get("email");
   const role = formData.get("role");
+  const source = formData.get("source");
   const url = new URL(`${apiBaseUrl}/tenants/invitations`);
+  // Origin of the invitation (e.g. `provider_connect`); the API may record it.
+  if (typeof source === "string" && source) {
+    url.searchParams.set("source", source);
+  }
 
   const body = JSON.stringify({
     data: {
@@ -193,5 +201,37 @@ export const revokeInvite = async (formData: FormData) => {
     return data || { success: true };
   } catch (error) {
     handleApiError(error);
+  }
+};
+
+export const acceptInvitation = async (token: string) => {
+  const parsed = invitationTokenSchema.safeParse(token);
+  if (!parsed.success) {
+    return { error: "Invalid invitation token" };
+  }
+
+  const headers = await getAuthHeaders({ contentType: true });
+
+  const url = new URL(`${apiBaseUrl}/invitations/accept`);
+
+  const body = JSON.stringify({
+    data: {
+      type: "invitations",
+      attributes: {
+        invitation_token: parsed.data,
+      },
+    },
+  });
+
+  try {
+    const response = await fetch(url.toString(), {
+      method: "POST",
+      headers,
+      body,
+    });
+
+    return handleApiResponse(response);
+  } catch (error) {
+    return handleApiError(error);
   }
 };

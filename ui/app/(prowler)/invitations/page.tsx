@@ -1,19 +1,17 @@
-import { Spacer } from "@heroui/spacer";
+import { Mail } from "lucide-react";
 import Link from "next/link";
-import React, { Suspense } from "react";
+import { Suspense } from "react";
 
 import { getInvitations } from "@/actions/invitations/invitation";
 import { getRoles } from "@/actions/roles";
-import { FilterControls } from "@/components/filters";
-import { filterInvitations } from "@/components/filters/data-filters";
-import { AddIcon } from "@/components/icons";
+import { InvitationsFilters } from "@/app/(prowler)/invitations/_components/invitations-filters";
 import {
   ColumnsInvitation,
   SkeletonTableInvitation,
 } from "@/components/invitations/table";
 import { Button } from "@/components/shadcn";
-import { ContentLayout } from "@/components/ui";
-import { DataTable, DataTableFilterCustom } from "@/components/ui/table";
+import { ContentLayout } from "@/components/shadcn/content-layout";
+import { DataTable } from "@/components/shadcn/table";
 import { InvitationProps, Role, SearchParamsProps } from "@/types";
 
 export default async function Invitations({
@@ -25,24 +23,20 @@ export default async function Invitations({
   const searchParamsKey = JSON.stringify(resolvedSearchParams || {});
 
   return (
-    <ContentLayout title="Invitations" icon="lucide:mail">
-      <FilterControls search />
+    <ContentLayout title="Invitations" icon={<Mail />}>
+      <div className="flex flex-col gap-6">
+        <div className="flex flex-row items-end justify-between">
+          <InvitationsFilters />
 
-      <div className="flex flex-row items-center justify-between">
-        <DataTableFilterCustom filters={filterInvitations || []} />
+          <Button asChild>
+            <Link href="/invitations/new">Send Invitation</Link>
+          </Button>
+        </div>
 
-        <Button asChild>
-          <Link href="/invitations/new">
-            Send Invitation
-            <AddIcon size={20} />
-          </Link>
-        </Button>
+        <Suspense key={searchParamsKey} fallback={<SkeletonTableInvitation />}>
+          <SSRDataTable searchParams={resolvedSearchParams} />
+        </Suspense>
       </div>
-      <Spacer y={8} />
-
-      <Suspense key={searchParamsKey} fallback={<SkeletonTableInvitation />}>
-        <SSRDataTable searchParams={resolvedSearchParams} />
-      </Suspense>
     </ContentLayout>
   );
 }
@@ -124,6 +118,7 @@ const SSRDataTable = async ({
       columns={ColumnsInvitation}
       data={expandedResponse?.data || []}
       metadata={invitationsData?.meta}
+      showSearch
     />
   );
 };

@@ -28,7 +28,7 @@ containers:
     image:
       repository: prowlercloud/prowler-api
       pullPolicy: IfNotPresent
-    command: ["../docker-entrypoint.sh", "beat"]
+    command: ["/home/prowler/docker-entrypoint.sh", "beat"]
 
 secrets:
   POSTGRES_HOST:
@@ -39,6 +39,9 @@ secrets:
   POSTGRES_PASSWORD:
   POSTGRES_DB:
   # Valkey settings
+  VALKEY_SCHEME: redis
+  VALKEY_USERNAME:
+  VALKEY_PASSWORD:
   VALKEY_HOST: valkey-headless
   VALKEY_PORT: "6379"
   VALKEY_DB: "0"
@@ -70,7 +73,7 @@ secrets:
   DJANGO_SECRETS_ENCRYPTION_KEY:
   DJANGO_BROKER_VISIBILITY_TIMEOUT: 86400
 
-releaseConfigRoot: /home/prowler/.cache/pypoetry/virtualenvs/prowler-api-NnJNioq7-py3.12/lib/python3.12/site-packages/
+releaseConfigRoot: /home/prowler/.venv/lib/python3.12/site-packages/
 releaseConfigPath: prowler/config/config.yaml
 
 mainConfig:
@@ -161,6 +164,28 @@ mainConfig:
     # aws.appstream_fleet_maximum_session_duration
     max_session_duration_seconds: 36000 # 10 Hours
 
+    # AWS Elastic Beanstalk Configuration
+    # aws.elasticbeanstalk_environment_php_platform_updated
+    # Oldest PHP branch still receiving security fixes
+    elasticbeanstalk_php_min_branch: "8.2"
+    # Oldest Amazon Linux 2023 PHP platform version bundling the fixed PHP release
+    elasticbeanstalk_php_min_platform_version: "4.13.13"
+
+    # AWS Lightsail Configuration
+    # aws.lightsail_instance_php_blueprint_updated
+    # Blueprint id prefixes that ship PHP and require manual runtime verification
+    lightsail_php_blueprints:
+      [
+        "wordpress",
+        "lamp",
+        "nginx",
+        "drupal",
+        "joomla",
+        "magento",
+        "prestashop",
+        "plesk",
+        "cpanel",
+      ]
     # AWS Lambda Configuration
     # aws.awslambda_function_using_supported_runtimes
     obsolete_lambda_runtimes:
@@ -208,6 +233,17 @@ mainConfig:
     # HIGH
     # MEDIUM
     ecr_repository_vulnerability_minimum_severity: "MEDIUM"
+
+    # AWS Inspector2
+    # aws.inspector2_coverage_recently_scanned
+    # Maximum days since Inspector2 last scanned an actively covered resource
+    inspector2_max_days_since_last_scan: 3
+    # aws.inspector2_active_findings_within_max_age
+    # Maximum days an Inspector2 finding can stay active since it was first observed
+    inspector2_active_finding_max_age_days: 192
+    # aws.inspector2_active_findings_no_known_exploited_vulnerabilities, aws.inspector2_active_findings_kev_within_due_date
+    # Check every active finding against the CISA KEV catalog, not only the ones with a public exploit (slower on accounts with many findings)
+    inspector2_kev_include_findings_without_exploit: False
 
     # AWS Trusted Advisor
     # aws.trustedadvisor_premium_support_plan_subscribed
@@ -435,6 +471,34 @@ mainConfig:
     # Minimum number of Availability Zones that an ELBv2 must be in
     elbv2_min_azs: 2
 
+    # AWS Post-Quantum TLS Configuration
+    # aws.acmpca_certificate_authority_pqc_key_algorithm
+    acmpca_pqc_key_algorithms:
+      - "ML_DSA_44"
+      - "ML_DSA_65"
+      - "ML_DSA_87"
+    # aws.cloudfront_distributions_pqc_tls_enabled
+    cloudfront_pqc_min_protocol_versions:
+      - "TLSv1.3_2025"
+    # aws.apigateway_domain_name_pqc_tls_enabled
+    apigateway_pqc_tls_allowed_policies:
+      - "SecurityPolicy_TLS13_1_2_FIPS_PFS_PQ_2025_09"
+      - "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
+      - "SecurityPolicy_TLS13_1_2_PQ_2025_09"
+
+    # AWS Post-Quantum SSH Key Exchange Configuration
+    # aws.transfer_server_pqc_ssh_kex_enabled
+    transfer_pqc_ssh_allowed_policies:
+      - "TransferSecurityPolicy-2025-03"
+      - "TransferSecurityPolicy-FIPS-2025-03"
+      - "TransferSecurityPolicy-AS2Restricted-2025-07"
+
+
+    # aws.rolesanywhere_trust_anchor_pqc_pki
+    rolesanywhere_pqc_pca_key_algorithms:
+      - "ML_DSA_44"
+      - "ML_DSA_65"
+      - "ML_DSA_87"
 
     # AWS Secrets Configuration
     # Patterns to ignore in the secrets checks
@@ -462,8 +526,9 @@ mainConfig:
     shodan_api_key: null
 
     # Azure App Service
+    # Minimum runtime versions; any newer version passes
     # azure.app_ensure_php_version_is_latest
-    php_latest_version: "8.2"
+    php_latest_version: "8.5"
     # azure.app_ensure_python_version_is_latest
     python_latest_version: "3.12"
     # azure.app_ensure_java_version_is_latest
@@ -587,13 +652,16 @@ resources: {}
   #   memory: 128Mi
 
 # This is to setup the liveness and readiness probes more information can be found here: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/
+# /health/live succeeds while the process answers; /health/ready also
+# checks PostgreSQL, Valkey and Neo4j connectivity and returns 503 when
+# any of them is unreachable.
 livenessProbe:
   httpGet:
-    path: /
+    path: /health/live
     port: http
 readinessProbe:
   httpGet:
-    path: /
+    path: /health/ready
     port: http
 
 #This section is for setting up autoscaling more information can be found here: https://kubernetes.io/docs/concepts/workloads/autoscaling/

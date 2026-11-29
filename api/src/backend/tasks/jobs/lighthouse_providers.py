@@ -1,15 +1,140 @@
-from typing import Dict
+import ssl
+from collections.abc import Iterable
 
 import boto3
+import httpcore
+import httpx
 import openai
+from api.models import LighthouseProviderConfiguration, LighthouseProviderModels
+from api.validators import (
+    resolve_lighthouse_openai_compatible_host,
+    validate_lighthouse_openai_compatible_base_url,
+)
 from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from celery.utils.log import get_task_logger
 
-from api.models import LighthouseProviderConfiguration, LighthouseProviderModels
-
 logger = get_task_logger(__name__)
+
+# OpenAI model prefixes to exclude from Lighthouse model selection.
+# These models don't support text chat completions and tool calling.
+EXCLUDED_OPENAI_MODEL_PREFIXES = (
+    "dall-e",  # Image generation
+    "whisper",  # Audio transcription
+    "tts-",  # Text-to-speech (tts-1, tts-1-hd, etc.)
+    "sora",  # Text-to-video (sora-2, sora-2-pro, etc.)
+    "text-embedding",  # Embeddings
+    "embedding",  # Embeddings (alternative naming)
+    "text-moderation",  # Content moderation
+    "omni-moderation",  # Content moderation
+    "text-davinci",  # Legacy completion models
+    "text-curie",  # Legacy completion models
+    "text-babbage",  # Legacy completion models
+    "text-ada",  # Legacy completion models
+    "davinci",  # Legacy completion models
+    "curie",  # Legacy completion models
+    "babbage",  # Legacy completion models
+    "ada",  # Legacy completion models
+    "computer-use",  # Computer control agent
+    "gpt-image",  # Image generation
+    "gpt-audio",  # Audio models
+    "gpt-realtime",  # Realtime voice API
+)
+
+# OpenAI model substrings to exclude (patterns that can appear anywhere in model ID).
+# These patterns identify non-chat model variants.
+EXCLUDED_OPENAI_MODEL_SUBSTRINGS = (
+    "-audio-",  # Audio preview models (gpt-4o-audio-preview, etc.)
+    "-realtime-",  # Realtime preview models (gpt-4o-realtime-preview, etc.)
+    "-transcribe",  # Transcription models (gpt-4o-transcribe, etc.)
+    "-tts",  # TTS models (gpt-4o-mini-tts)
+    "-instruct",  # Legacy instruct models (gpt-3.5-turbo-instruct, etc.)
+)
+
+OPENAI_COMPATIBLE_AUTHENTICATION_ERROR = "API key is invalid or missing"
+OPENAI_COMPATIBLE_CONNECTION_ERROR = "Provider connection failed"
+
+
+class _OpenAICompatibleProviderError(Exception):
+    """Sanitized OpenAI-compatible provider error safe for task results."""
+
+
+def _sanitize_openai_compatible_error(error: Exception) -> str:
+    status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        response = getattr(error, "response", None)
+        status_code = getattr(response, "status_code", None)
+
+    if status_code == 401:
+        return OPENAI_COMPATIBLE_AUTHENTICATION_ERROR
+    return OPENAI_COMPATIBLE_CONNECTION_ERROR
+
+
+class _LighthouseOpenAICompatibleNetworkBackend(httpcore.SyncBackend):
+    """Validate and pin DNS results immediately before TCP connections."""
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.NetworkStream:
+        resolved_addresses = resolve_lighthouse_openai_compatible_host(host, port)
+        last_error: httpcore.ConnectError | httpcore.ConnectTimeout | None = None
+
+        for address in resolved_addresses:
+            try:
+                return super().connect_tcp(
+                    address,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as error:
+                last_error = error
+
+        if last_error:
+            raise last_error
+        raise httpcore.ConnectError("No resolved addresses are available")
+
+
+class _LighthouseOpenAICompatibleHTTPTransport(httpx.HTTPTransport):
+    """HTTP transport that connects only to validated public IP addresses."""
+
+    def __init__(self) -> None:
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ssl.create_default_context(),
+            network_backend=_LighthouseOpenAICompatibleNetworkBackend(),
+        )
+
+
+def _create_openai_compatible_http_client() -> httpx.Client:
+    """Create the restricted HTTP client used for OpenAI-compatible providers."""
+    return httpx.Client(
+        follow_redirects=False,
+        trust_env=False,
+        transport=_LighthouseOpenAICompatibleHTTPTransport(),
+    )
+
+
+def _list_openai_compatible_models(base_url: str, api_key: str):
+    validate_lighthouse_openai_compatible_base_url(base_url)
+    try:
+        with _create_openai_compatible_http_client() as http_client:
+            client = openai.OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                http_client=http_client,
+            )
+            return client.models.list()
+    except Exception as error:
+        raise _OpenAICompatibleProviderError(
+            _sanitize_openai_compatible_error(error)
+        ) from error
 
 
 def _extract_error_message(e: Exception) -> str:
@@ -69,7 +194,7 @@ def _extract_openai_api_key(
 
 def _extract_openai_compatible_params(
     provider_cfg: LighthouseProviderConfiguration,
-) -> Dict[str, str] | None:
+) -> dict[str, str] | None:
     """
     Extract base_url and api_key for OpenAI-compatible providers.
     """
@@ -82,12 +207,13 @@ def _extract_openai_compatible_params(
         return None
     if not isinstance(base_url, str) or not base_url:
         return None
+    validate_lighthouse_openai_compatible_base_url(base_url, resolve_dns=False)
     return {"base_url": base_url, "api_key": api_key}
 
 
 def _extract_bedrock_credentials(
     provider_cfg: LighthouseProviderConfiguration,
-) -> Dict[str, str] | None:
+) -> dict[str, str] | None:
     """
     Safely extract AWS Bedrock credentials from a provider configuration.
 
@@ -142,7 +268,7 @@ def _extract_bedrock_credentials(
 
 
 def _create_bedrock_client(
-    bedrock_creds: Dict[str, str], service_name: str = "bedrock"
+    bedrock_creds: dict[str, str], service_name: str = "bedrock"
 ):
     """
     Create a boto3 Bedrock client with the appropriate authentication method.
@@ -186,7 +312,7 @@ def _create_bedrock_client(
     )
 
 
-def check_lighthouse_provider_connection(provider_config_id: str) -> Dict:
+def check_lighthouse_provider_connection(provider_config_id: str) -> dict:
     """
     Validate a Lighthouse provider configuration by calling the provider API and
     toggle its active state accordingly.
@@ -253,13 +379,7 @@ def check_lighthouse_provider_connection(provider_config_id: str) -> Dict:
                     "error": "Base URL or API key is invalid or missing",
                 }
 
-            # Test connection using OpenAI SDK with custom base_url
-            # Note: base_url should include version (e.g., https://openrouter.ai/api/v1)
-            client = openai.OpenAI(
-                api_key=params["api_key"],
-                base_url=params["base_url"],
-            )
-            _ = client.models.list()
+            _ = _list_openai_compatible_models(params["base_url"], params["api_key"])
 
         else:
             return {"connected": False, "error": "Unsupported provider type"}
@@ -279,27 +399,48 @@ def check_lighthouse_provider_connection(provider_config_id: str) -> Dict:
         return {"connected": False, "error": error_message}
 
 
-def _fetch_openai_models(api_key: str) -> Dict[str, str]:
+def _fetch_openai_models(api_key: str) -> dict[str, str]:
     """
     Fetch available models from OpenAI API.
+
+    Filters out models that don't support text input/output and tool calling,
+    such as image generation (DALL-E), audio transcription (Whisper),
+    text-to-speech (TTS), embeddings, and moderation models.
 
     Args:
         api_key: OpenAI API key for authentication.
 
     Returns:
         Dict mapping model_id to model_name. For OpenAI, both are the same
-        as the API doesn't provide separate display names.
+        as the API doesn't provide separate display names. Only includes
+        models that support text input, text output or tool calling.
 
     Raises:
         Exception: If the API call fails.
     """
     client = openai.OpenAI(api_key=api_key)
     models = client.models.list()
-    # OpenAI uses model.id for both ID and display name
-    return {m.id: m.id for m in getattr(models, "data", [])}
+
+    # Filter models to only include those supporting chat completions + tool calling
+    filtered_models = {}
+    for model in getattr(models, "data", []):
+        model_id = model.id
+
+        # Skip if model ID starts with excluded prefixes
+        if model_id.startswith(EXCLUDED_OPENAI_MODEL_PREFIXES):
+            continue
+
+        # Skip if model ID contains excluded substrings
+        if any(substring in model_id for substring in EXCLUDED_OPENAI_MODEL_SUBSTRINGS):
+            continue
+
+        # Include model (supports chat completions + tool calling)
+        filtered_models[model_id] = model_id
+
+    return filtered_models
 
 
-def _fetch_openai_compatible_models(base_url: str, api_key: str) -> Dict[str, str]:
+def _fetch_openai_compatible_models(base_url: str, api_key: str) -> dict[str, str]:
     """
     Fetch available models from an OpenAI-compatible API using the OpenAI SDK.
 
@@ -308,10 +449,9 @@ def _fetch_openai_compatible_models(base_url: str, api_key: str) -> Dict[str, st
 
     Note: base_url should include version (e.g., https://openrouter.ai/api/v1)
     """
-    client = openai.OpenAI(api_key=api_key, base_url=base_url)
-    models = client.models.list()
+    models = _list_openai_compatible_models(base_url, api_key)
 
-    available_models: Dict[str, str] = {}
+    available_models: dict[str, str] = {}
     for model in models.data:
         model_id = model.id
         # Prefer provider-supplied human-friendly name when available
@@ -406,7 +546,7 @@ def _extract_foundation_model_ids(profile_models: list) -> list[str]:
 
 def _build_inference_profile_map(
     bedrock_client, region: str
-) -> Dict[str, tuple[str, str]]:
+) -> dict[str, tuple[str, str]]:
     """
     Build map of foundation_model_id -> best inference profile.
 
@@ -416,7 +556,7 @@ def _build_inference_profile_map(
         Prefers region-matched profiles over others
     """
     region_prefix = _get_region_prefix(region)
-    model_to_profile: Dict[str, tuple[str, str]] = {}
+    model_to_profile: dict[str, tuple[str, str]] = {}
 
     try:
         response = bedrock_client.list_inference_profiles()
@@ -477,7 +617,7 @@ def _check_on_demand_availability(bedrock_client, model_id: str) -> bool:
         return False
 
 
-def _fetch_bedrock_models(bedrock_creds: Dict[str, str]) -> Dict[str, str]:
+def _fetch_bedrock_models(bedrock_creds: dict[str, str]) -> dict[str, str]:
     """
     Fetch available models from AWS Bedrock, preferring inference profiles over ON_DEMAND.
 
@@ -504,7 +644,7 @@ def _fetch_bedrock_models(bedrock_creds: Dict[str, str]) -> Dict[str, str]:
     foundation_response = bedrock_client.list_foundation_models()
     model_summaries = foundation_response.get("modelSummaries", [])
 
-    models_to_return: Dict[str, str] = {}
+    models_to_return: dict[str, str] = {}
     on_demand_models: set[str] = set()
 
     for model in model_summaries:
@@ -529,7 +669,7 @@ def _fetch_bedrock_models(bedrock_creds: Dict[str, str]) -> Dict[str, str]:
                 models_to_return[model_id] = model_name
                 on_demand_models.add(model_id)
 
-    available_models: Dict[str, str] = {}
+    available_models: dict[str, str] = {}
 
     for model_id, model_name in models_to_return.items():
         if model_id in on_demand_models:
@@ -541,7 +681,7 @@ def _fetch_bedrock_models(bedrock_creds: Dict[str, str]) -> Dict[str, str]:
     return available_models
 
 
-def refresh_lighthouse_provider_models(provider_config_id: str) -> Dict:
+def refresh_lighthouse_provider_models(provider_config_id: str) -> dict:
     """
     Refresh the catalog of models for a Lighthouse provider configuration.
 
@@ -563,7 +703,7 @@ def refresh_lighthouse_provider_models(provider_config_id: str) -> Dict:
         LighthouseProviderConfiguration.DoesNotExist: If no configuration exists with the given ID.
     """
     provider_cfg = LighthouseProviderConfiguration.objects.get(pk=provider_config_id)
-    fetched_models: Dict[str, str] = {}
+    fetched_models: dict[str, str] = {}
 
     try:
         if (

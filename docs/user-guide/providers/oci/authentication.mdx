@@ -1,5 +1,5 @@
 ---
-title: 'Oracle Cloud Infrastructure (OCI) Authentication'
+title: 'Oracle Cloud Infrastructure (OCI) Authentication in Prowler'
 ---
 
 This guide covers all authentication methods supported by Prowler for Oracle Cloud Infrastructure (OCI).
@@ -55,7 +55,7 @@ After running `oci session authenticate`, you need to manually add your user OCI
 
 **Get your user OCID from the OCI Console:**
 
-Navigate to: **Identity & Security** → **Users** → Click on your username → Copy the OCID
+Navigate to: **Identity & Security** → **Users** → Click your username → Copy the OCID
 
 ![Get User OCID from OCI Console](./images/oci-user-ocid.png)
 
@@ -164,7 +164,7 @@ prowler oci --profile PRODUCTION
 Use a config file from a custom location:
 
 ```bash
-prowler oci --config-file /path/to/custom/config
+prowler oci --oci-config-file /path/to/custom/config
 ```
 
 ### Setting Up API Keys
@@ -377,7 +377,7 @@ ls -la ~/.oci/config
 mkdir -p ~/.oci
 
 # Specify custom location
-prowler oci --config-file /path/to/config
+prowler oci --oci-config-file /path/to/config
 ```
 
 #### Error: "InvalidKeyOrSignature"
@@ -434,7 +434,7 @@ prowler oci --config-file /path/to/config
 
 **Cause**: Insufficient IAM permissions
 
-**Solution**: Add required policies (see [Required Permissions](./getting-started-oci.md#required-permissions))
+**Solution**: Add required policies (see [Required Permissions](/user-guide/providers/oci/getting-started-oci#required-permissions))
 
 ### Configuration Validation
 

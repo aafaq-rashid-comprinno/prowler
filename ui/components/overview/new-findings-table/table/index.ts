@@ -1,2 +1,2 @@
-export * from "./column-new-findings-to-date";
+export * from "./latest-findings-table";
 export * from "./skeleton-table-new-findings";

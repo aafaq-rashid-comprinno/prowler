@@ -1,4 +1,3 @@
-import { Select, SelectItem } from "@heroui/select";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { MailIcon, ShieldIcon } from "lucide-react";
 import { Dispatch, SetStateAction } from "react";
@@ -6,12 +5,17 @@ import { Controller, useForm } from "react-hook-form";
 import * as z from "zod";
 
 import { updateInvite } from "@/actions/invitations/invitation";
-import { useToast } from "@/components/ui";
-import { CustomInput } from "@/components/ui/custom";
-import { Form, FormButtons } from "@/components/ui/form";
+import { useToast, Card, CardContent } from "@/components/shadcn";
+import { CustomInput } from "@/components/shadcn/custom";
+import { Form, FormButtons } from "@/components/shadcn/form";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/shadcn/select/select";
 import { editInviteFormSchema } from "@/types";
-
-import { Card, CardContent } from "../../shadcn";
 
 export const EditForm = ({
   invitationId,
@@ -97,14 +101,14 @@ export const EditForm = ({
       >
         <Card variant="inner">
           <CardContent className="flex flex-row justify-center gap-4">
-            <div className="text-small text-text-neutral-secondary flex items-center">
+            <div className="text-text-neutral-secondary flex items-center text-sm">
               <MailIcon className="text-text-neutral-secondary mr-2 h-4 w-4" />
               <span className="text-text-neutral-secondary">Email:</span>
               <span className="text-text-neutral-secondary ml-2 font-semibold">
                 {invitationEmail}
               </span>
             </div>
-            <div className="text-small flex items-center text-gray-600">
+            <div className="flex items-center text-sm text-gray-600">
               <ShieldIcon className="text-text-neutral-secondary mr-2 h-4 w-4" />
               <span className="text-text-neutral-secondary">Role:</span>
               <span className="text-text-neutral-secondary ml-2 font-semibold">
@@ -126,27 +130,25 @@ export const EditForm = ({
             isRequired={false}
           />
         </div>
-        <div>
+        <div className="flex flex-col gap-1.5">
+          <label className="text-text-neutral-secondary text-sm font-medium">
+            Role
+          </label>
           <Controller
             name="role"
             control={form.control}
             render={({ field }) => (
-              <Select
-                {...field}
-                label="Role"
-                placeholder="Select a role"
-                classNames={{
-                  selectorIcon: "right-2",
-                }}
-                variant="flat"
-                selectedKeys={[field.value || ""]}
-                onSelectionChange={(selected) =>
-                  field.onChange(selected?.currentKey || "")
-                }
-              >
-                {roles.map((role) => (
-                  <SelectItem key={role.id}>{role.name}</SelectItem>
-                ))}
+              <Select value={field.value} onValueChange={field.onChange}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Select a role" />
+                </SelectTrigger>
+                <SelectContent>
+                  {roles.map((role) => (
+                    <SelectItem key={role.id} value={role.id}>
+                      {role.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
               </Select>
             )}
           />

@@ -5,11 +5,11 @@ import { useForm } from "react-hook-form";
 import * as z from "zod";
 
 import { createApiKey } from "@/actions/api-keys/api-keys";
-import { useToast } from "@/components/ui";
-import { CustomInput } from "@/components/ui/custom";
-import { CustomAlertModal } from "@/components/ui/custom/custom-alert-modal";
-import { CustomLink } from "@/components/ui/custom/custom-link";
-import { Form, FormButtons } from "@/components/ui/form";
+import { useToast } from "@/components/shadcn";
+import { CustomInput } from "@/components/shadcn/custom";
+import { CustomLink } from "@/components/shadcn/custom/custom-link";
+import { Form, FormButtons } from "@/components/shadcn/form";
+import { Modal } from "@/components/shadcn/modal";
 
 import { DEFAULT_EXPIRY_DAYS } from "./api-keys/constants";
 import { calculateExpiryDate } from "./api-keys/utils";
@@ -86,8 +86,8 @@ export const CreateApiKeyModal = ({
   };
 
   return (
-    <CustomAlertModal
-      isOpen={isOpen}
+    <Modal
+      open={isOpen}
       onOpenChange={(open) => !open && handleClose()}
       title="Create API Key"
       size="lg"
@@ -99,12 +99,12 @@ export const CreateApiKeyModal = ({
         >
           <p className="text-xs text-gray-500">
             Need help configuring API Keys?{" "}
-            <CustomLink href="https://docs.prowler.com/user-guide/providers/prowler-app-api-keys">
+            <CustomLink href="https://docs.prowler.com/user-guide/tutorials/prowler-app-api-keys">
               Read the docs
             </CustomLink>
           </p>
 
-          <div className="flex w-full justify-center gap-6">
+          <div className="flex flex-col gap-2">
             <CustomInput
               control={form.control}
               name="name"
@@ -139,6 +139,6 @@ export const CreateApiKeyModal = ({
           />
         </form>
       </Form>
-    </CustomAlertModal>
+    </Modal>
   );
 };

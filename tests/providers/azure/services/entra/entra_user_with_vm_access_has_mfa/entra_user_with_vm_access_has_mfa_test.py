@@ -3,8 +3,11 @@ from uuid import uuid4
 
 from prowler.providers.azure.config import VIRTUAL_MACHINE_ADMINISTRATOR_LOGIN_ROLE_ID
 from tests.providers.azure.azure_fixtures import (
+    AZURE_SUBSCRIPTION_DISPLAY,
     AZURE_SUBSCRIPTION_ID,
+    AZURE_SUBSCRIPTION_NAME,
     DOMAIN,
+    TENANT_IDS,
     set_mocked_azure_provider,
 )
 
@@ -12,12 +15,20 @@ from tests.providers.azure.azure_fixtures import (
 class Test_iam_assignment_priviledge_access_vm_has_mfa:
     def test_iam_no_roles(self):
         iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         entra_client = mock.MagicMock
-
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {}
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         with (
             mock.patch(
                 "prowler.providers.common.provider.Provider.get_global_provider",
                 return_value=set_mocked_azure_provider(),
+            ),
+            mock.patch(
+                "prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa.entra_client",
+                new=entra_client,
             ),
             mock.patch(
                 "prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa.iam_client",
@@ -37,8 +48,13 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
 
     def test_entra_user_with_vm_access_has_mfa(self):
         iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         role_assigment_id = str(uuid4())
         entra_client = mock.MagicMock
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {}
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         user_id = str(uuid4())
 
         with (
@@ -61,10 +77,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                     new=entra_client,
                 ),
             ):
-                from prowler.providers.azure.services.entra.entra_service import (
-                    AuthMethod,
-                    User,
-                )
+                from prowler.providers.azure.services.entra.entra_service import User
                 from prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa import (
                     entra_user_with_vm_access_has_mfa,
                 )
@@ -90,12 +103,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                         f"test@{DOMAIN}": User(
                             id=user_id,
                             name="test",
-                            authentication_methods=[
-                                AuthMethod(id=str(uuid4()), type="Password"),
-                                AuthMethod(
-                                    id=str(uuid4()), type="MicrosoftAuthenticator"
-                                ),
-                            ],
+                            is_mfa_capable=True,
                         )
                     }
                 }
@@ -106,7 +114,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                 assert result[0].status == "PASS"
                 assert (
                     result[0].status_extended
-                    == f"User test can access VMs in subscription {AZURE_SUBSCRIPTION_ID} but it has MFA."
+                    == f"User test can access VMs in subscription {AZURE_SUBSCRIPTION_DISPLAY} but it has MFA."
                 )
                 assert result[0].subscription == AZURE_SUBSCRIPTION_ID
                 assert result[0].resource_name == "test"
@@ -114,8 +122,13 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
 
     def test_entra_user_with_vm_access_has_mfa_no_mfa(self):
         iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         role_assigment_id = str(uuid4())
         entra_client = mock.MagicMock
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {}
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         user_id = str(uuid4())
 
         with (
@@ -138,10 +151,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                     new=entra_client,
                 ),
             ):
-                from prowler.providers.azure.services.entra.entra_service import (
-                    AuthMethod,
-                    User,
-                )
+                from prowler.providers.azure.services.entra.entra_service import User
                 from prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa import (
                     entra_user_with_vm_access_has_mfa,
                 )
@@ -167,9 +177,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                         f"test@{DOMAIN}": User(
                             id=user_id,
                             name="test",
-                            authentication_methods=[
-                                AuthMethod(id=str(uuid4()), type="Password"),
-                            ],
+                            is_mfa_capable=False,
                         )
                     }
                 }
@@ -180,7 +188,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                 assert result[0].status == "FAIL"
                 assert (
                     result[0].status_extended
-                    == f"User test without MFA can access VMs in subscription {AZURE_SUBSCRIPTION_ID}"
+                    == f"User test without MFA can access VMs in subscription {AZURE_SUBSCRIPTION_DISPLAY}"
                 )
                 assert result[0].subscription == AZURE_SUBSCRIPTION_ID
                 assert result[0].resource_name == "test"
@@ -188,8 +196,13 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
 
     def test_entra_user_with_vm_access_has_mfa_no_user(self):
         iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         role_assigment_id = str(uuid4())
         entra_client = mock.MagicMock
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {}
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         user_id = str(uuid4())
 
         with (
@@ -240,8 +253,13 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
 
     def test_entra_user_with_vm_access_has_mfa_no_role(self):
         iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         role_assigment_id = str(uuid4())
         entra_client = mock.MagicMock
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {}
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
         user_id = str(uuid4())
 
         with (
@@ -264,10 +282,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                     new=entra_client,
                 ),
             ):
-                from prowler.providers.azure.services.entra.entra_service import (
-                    AuthMethod,
-                    User,
-                )
+                from prowler.providers.azure.services.entra.entra_service import User
                 from prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa import (
                     entra_user_with_vm_access_has_mfa,
                 )
@@ -293,12 +308,7 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                         f"test@{DOMAIN}": User(
                             id=user_id,
                             name="test",
-                            authentication_methods=[
-                                AuthMethod(id=str(uuid4()), type="Password"),
-                                AuthMethod(
-                                    id=str(uuid4()), type="MicrosoftAuthenticator"
-                                ),
-                            ],
+                            is_mfa_capable=True,
                         )
                     }
                 }
@@ -306,3 +316,44 @@ class Test_iam_assignment_priviledge_access_vm_has_mfa:
                 check = entra_user_with_vm_access_has_mfa()
                 result = check.execute()
                 assert len(result) == 0
+
+    def test_entra_users_retrieval_error_reports_single_manual(self):
+        """Graph could not return the tenant's users -> one tenant-level MANUAL."""
+        iam_client = mock.MagicMock
+        iam_client.resource_groups = {}
+        iam_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
+        entra_client = mock.MagicMock
+        entra_client.resource_groups = {}
+        entra_client.users_retrieval_errors = {DOMAIN: "ODataError HTTP 503"}
+        entra_client.tenant_ids = [TENANT_IDS[0]]
+        entra_client.subscriptions = {AZURE_SUBSCRIPTION_ID: AZURE_SUBSCRIPTION_NAME}
+
+        with (
+            mock.patch(
+                "prowler.providers.common.provider.Provider.get_global_provider",
+                return_value=set_mocked_azure_provider(),
+            ),
+            mock.patch(
+                "prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa.entra_client",
+                new=entra_client,
+            ),
+            mock.patch(
+                "prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa.iam_client",
+                new=iam_client,
+            ),
+        ):
+            from prowler.providers.azure.services.entra.entra_user_with_vm_access_has_mfa.entra_user_with_vm_access_has_mfa import (
+                entra_user_with_vm_access_has_mfa,
+            )
+
+            iam_client.role_assignments = {}
+            entra_client.users = {DOMAIN: {}}
+
+            result = entra_user_with_vm_access_has_mfa().execute()
+
+            assert len(result) == 1
+            assert result[0].status == "MANUAL"
+            assert "did not return the tenant's users" in result[0].status_extended
+            assert "503" in result[0].status_extended
+            assert result[0].subscription == f"Tenant: {DOMAIN}"
+            assert result[0].resource_id == TENANT_IDS[0]

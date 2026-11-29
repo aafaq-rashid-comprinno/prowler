@@ -754,6 +754,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -1454,6 +1455,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -1598,6 +1600,20 @@
         {
           "Section": "1.3.1: Network access to and from the cardholder data environment is restricted. ",
           "Service": "waf"
+        }
+      ]
+    },
+    {
+      "Id": "1.3.1.53",
+      "Description": "Checks if Nitro Enclave parent instances have a public IP address or reside in a subnet routed to an internet gateway",
+      "Name": "ec2",
+      "Checks": [
+        "ec2_confidential_workload_host_public_ip"
+      ],
+      "Attributes": [
+        {
+          "Section": "1.3.1: Network access to and from the cardholder data environment is restricted. ",
+          "Service": "ec2"
         }
       ]
     },
@@ -2168,6 +2184,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -2312,6 +2329,20 @@
         {
           "Section": "1.3.2: Network access to and from the cardholder data environment is restricted. ",
           "Service": "waf"
+        }
+      ]
+    },
+    {
+      "Id": "1.3.2.53",
+      "Description": "Checks if security groups attached to Nitro Enclave parent instances allow unrestricted ingress from 0.0.0.0/0 or ::/0",
+      "Name": "ec2",
+      "Checks": [
+        "ec2_confidential_workload_host_unrestricted_ingress"
+      ],
+      "Attributes": [
+        {
+          "Section": "1.3.2: Network access to and from the cardholder data environment is restricted. ",
+          "Service": "ec2"
         }
       ]
     },
@@ -2988,6 +3019,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -3132,6 +3164,20 @@
         {
           "Section": "1.4.2: Network connections between trusted and untrusted networks are controlled. ",
           "Service": "waf"
+        }
+      ]
+    },
+    {
+      "Id": "1.4.2.51",
+      "Description": "Checks if security groups attached to Nitro Enclave parent instances expose vsock-proxy TCP ports to sources outside the VPC",
+      "Name": "ec2",
+      "Checks": [
+        "ec2_confidential_workload_host_vsock_proxy_exposed"
+      ],
+      "Attributes": [
+        {
+          "Section": "1.4.2: Network connections between trusted and untrusted networks are controlled. ",
+          "Service": "ec2"
         }
       ]
     },
@@ -3850,6 +3896,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -4397,6 +4444,14 @@
       "Name": "securityhub",
       "Checks": [
         "securityhub_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -9276,6 +9331,14 @@
       "Checks": [
         "securityhub_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "10.4.1.1: Audit logs are reviewed to identify anomalies or suspicious activity. ",
@@ -9358,6 +9421,14 @@
       "Checks": [
         "securityhub_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "10.4.1: Audit logs are reviewed to identify anomalies or suspicious activity. ",
@@ -9388,6 +9459,20 @@
         {
           "Section": "10.4.1: Audit logs are reviewed to identify anomalies or suspicious activity. ",
           "Service": "wafv2"
+        }
+      ]
+    },
+    {
+      "Id": "10.4.1.7",
+      "Description": "Checks if KMS attestation activity originates from enclave images whose PCR values do not match any known record",
+      "Name": "kms",
+      "Checks": [
+        "kms_key_enclave_attestation_unknown_image"
+      ],
+      "Attributes": [
+        {
+          "Section": "10.4.1: Audit logs are reviewed to identify anomalies or suspicious activity. ",
+          "Service": "kms"
         }
       ]
     },
@@ -9453,6 +9538,14 @@
       "Name": "securityhub",
       "Checks": [
         "securityhub_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -9545,6 +9638,14 @@
       "Name": "cloudwatch",
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
       ],
       "Attributes": [
         {
@@ -10174,6 +10275,14 @@
       "Checks": [
         "securityhub_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "10.6.3: Time-synchronization mechanisms support consistent time settings across all systems. ",
@@ -10338,6 +10447,14 @@
       "Checks": [
         "securityhub_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "10.7.1: Failures of critical security control systems are detected, reported, and responded to promptly. ",
@@ -10445,6 +10562,14 @@
       "Name": "securityhub",
       "Checks": [
         "securityhub_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -10620,6 +10745,14 @@
       "Checks": [
         "guardduty_is_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "guardduty_is_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "11.5.1.1: Network intrusions and unexpected file changes are detected and responded to. ",
@@ -10647,6 +10780,14 @@
       "Name": "guardduty",
       "Checks": [
         "guardduty_is_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "guardduty_is_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {
@@ -11146,6 +11287,20 @@
       ]
     },
     {
+      "Id": "2.2.5.18",
+      "Description": "Checks if Nitro Enclave parent instances enforce IMDSv2 by requiring session tokens for instance metadata requests",
+      "Name": "ec2",
+      "Checks": [
+        "ec2_confidential_workload_host_imdsv2_not_enforced"
+      ],
+      "Attributes": [
+        {
+          "Section": "2.2.5: System components are configured and managed securely. ",
+          "Service": "ec2"
+        }
+      ]
+    },
+    {
       "Id": "2.2.7.1",
       "Description": "Checks if HTTP to HTTPS redirection is configured on all HTTP listeners of Application Load Balancers",
       "Name": "elb",
@@ -11440,6 +11595,14 @@
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
+      ],
       "Attributes": [
         {
           "Section": "3.2.1: Storage of account data is kept to a minimum. ",
@@ -11561,6 +11724,14 @@
       "Name": "cloudwatch",
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
       ],
       "Attributes": [
         {
@@ -11684,6 +11855,14 @@
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
+      ],
       "Attributes": [
         {
           "Section": "3.3.1.3: Sensitive authentication data (SAD) is not stored after authorization. ",
@@ -11806,6 +11985,14 @@
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
+      ],
       "Attributes": [
         {
           "Section": "3.3.2: Sensitive authentication data (SAD) is not stored after authorization. ",
@@ -11927,6 +12114,14 @@
       "Name": "cloudwatch",
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
       ],
       "Attributes": [
         {
@@ -13060,6 +13255,20 @@
       ]
     },
     {
+      "Id": "3.5.1.36",
+      "Description": "Checks if KMS attestation events record enclaves running in debug mode, identified by all-zero PCR values",
+      "Name": "kms",
+      "Checks": [
+        "kms_key_enclave_debug_attestation_detected"
+      ],
+      "Attributes": [
+        {
+          "Section": "3.5.1: Primary account number (PAN) is secured wherever it is stored. ",
+          "Service": "kms"
+        }
+      ]
+    },
+    {
       "Id": "3.6.1.2.1",
       "Description": "Checks if AWS Certificate Manager Certificates in your account are marked for expiration within the specified number of days",
       "Name": "acm",
@@ -13548,6 +13757,20 @@
       ]
     },
     {
+      "Id": "3.6.1.10",
+      "Description": "Checks if KMS key policies used by Nitro Enclave workloads require enclave attestation condition keys",
+      "Name": "kms",
+      "Checks": [
+        "kms_key_enclave_attestation_not_enforced"
+      ],
+      "Attributes": [
+        {
+          "Section": "3.6.1: Cryptographic keys used to protect stored account data are secured. ",
+          "Service": "kms"
+        }
+      ]
+    },
+    {
       "Id": "3.7.1.1",
       "Description": "Checks if AWS Certificate Manager Certificates in your account are marked for expiration within the specified number of days",
       "Name": "acm",
@@ -13567,6 +13790,17 @@
       "Name": "acm",
       "Checks": [
         "acm_certificates_with_secure_key_algorithms"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "acm_certificates_with_secure_key_algorithms",
+          "ConfigKey": "insecure_key_algorithms",
+          "Operator": "superset",
+          "Value": [
+            "RSA-1024",
+            "P-192"
+          ]
+        }
       ],
       "Attributes": [
         {
@@ -13675,6 +13909,20 @@
       "Name": "kms",
       "Checks": [
         "kms_cmk_not_deleted_unintentionally"
+      ],
+      "Attributes": [
+        {
+          "Section": "3.7.1: Where cryptography is used to protect stored account data, key management processes and procedures covering all aspects of the key lifecycle are defined and implemented. ",
+          "Service": "kms"
+        }
+      ]
+    },
+    {
+      "Id": "3.7.1.11",
+      "Description": "Checks if the PCR values authorized in KMS key policies match the customer-maintained golden values for expected enclave images",
+      "Name": "kms",
+      "Checks": [
+        "kms_key_enclave_attestation_pcr_mismatch"
       ],
       "Attributes": [
         {
@@ -14995,6 +15243,14 @@
       "Name": "cloudwatch",
       "Checks": [
         "cloudwatch_log_group_retention_policy_specific_days_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "cloudwatch_log_group_retention_policy_specific_days_enabled",
+          "ConfigKey": "log_group_retention_days",
+          "Operator": "gte",
+          "Value": 365
+        }
       ],
       "Attributes": [
         {
@@ -16334,6 +16590,20 @@
         {
           "Section": "7.2.1: Access to system components and data is appropriately defined and assigned. ",
           "Service": "shield"
+        }
+      ]
+    },
+    {
+      "Id": "7.2.1.30",
+      "Description": "Checks if KMS key policies contain an alternative authorization path granting the same operations without requiring enclave attestation",
+      "Name": "kms",
+      "Checks": [
+        "kms_key_enclave_attestation_bypassable_path"
+      ],
+      "Attributes": [
+        {
+          "Section": "7.2.1: Access to system components and data is appropriately defined and assigned. ",
+          "Service": "kms"
         }
       ]
     },
@@ -19230,6 +19500,20 @@
       ]
     },
     {
+      "Id": "8.2.8.25",
+      "Description": "Checks if Nitro Enclave parent instances enforce IMDSv2, preventing unauthenticated retrieval of the credentials used to call KMS",
+      "Name": "ec2",
+      "Checks": [
+        "ec2_confidential_workload_host_imdsv2_not_enforced"
+      ],
+      "Attributes": [
+        {
+          "Section": "8.2.8: User identification and related accounts for users and administrators are strictly managed throughout an accounts lifecycle. ",
+          "Service": "ec2"
+        }
+      ]
+    },
+    {
       "Id": "8.3.10.1.1",
       "Description": "Checks if active IAM access keys are rotated (changed) within the number of days specified in maxAccessKeyAge",
       "Name": "iam",
@@ -21686,6 +21970,7 @@
       "Description": "Checks if Service Endpoint for the service provided in rule parameter is created for each Amazon Virtual Private Cloud (Amazon VPC)",
       "Name": "vpc",
       "Checks": [
+        "bedrock_vpc_endpoints_configured",
         "vpc_endpoint_for_ec2_enabled"
       ],
       "Attributes": [
@@ -22498,6 +22783,14 @@
       "Checks": [
         "securityhub_enabled"
       ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
+      ],
       "Attributes": [
         {
           "Section": "A3.3.1: PCI DSS is incorporated into business-as-usual (BAU) activities. ",
@@ -22993,6 +23286,14 @@
       "Name": "securityhub",
       "Checks": [
         "securityhub_enabled"
+      ],
+      "ConfigRequirements": [
+        {
+          "Check": "securityhub_enabled",
+          "ConfigKey": "mute_non_default_regions",
+          "Operator": "eq",
+          "Value": false
+        }
       ],
       "Attributes": [
         {

@@ -19,6 +19,7 @@ class VPC(AWSService):
         self.vpcs = {}
         self.vpc_peering_connections = []
         self.vpc_endpoints = []
+        self.vpc_endpoint_policy_supported = {}
         self.vpc_endpoint_services = []
         self.__threading_call__(self._describe_vpcs)
         self.__threading_call__(self._describe_vpc_peering_connections)
@@ -264,7 +265,14 @@ class VPC(AWSService):
             for page in describe_vpc_endpoint_services_paginator.paginate():
                 for endpoint in page["ServiceDetails"]:
                     try:
-                        if endpoint["Owner"] != "amazon":
+                        # Record policy support for all services, since endpoints can point to Amazon or third-party ones.
+                        self.vpc_endpoint_policy_supported[endpoint["ServiceName"]] = (
+                            endpoint.get("VpcEndpointPolicySupported")
+                        )
+                        # Only collect endpoint services owned by the audited account.
+                        # The API returns ALL available services in the region,
+                        # including Amazon and third-party ones we can't inspect.
+                        if endpoint["Owner"] == self.audited_account:
                             arn = f"arn:{self.audited_partition}:ec2:{regional_client.region}:{self.audited_account}:vpc-endpoint-service/{endpoint['ServiceId']}"
                             if not self.audit_resources or (
                                 is_resource_filtered(arn, self.audit_resources)
@@ -303,9 +311,13 @@ class VPC(AWSService):
                     ]:
                         service.allowed_principals.append(principal["Principal"])
                 except ClientError as error:
-                    if (
-                        error.response["Error"]["Code"]
-                        == "InvalidVpcEndpointServiceId.NotFound"
+                    # AccessDenied/UnauthorizedOperation can occur if a
+                    # non-owned service slips through or permissions change
+                    # between collection and this call.
+                    if error.response["Error"]["Code"] in (
+                        "InvalidVpcEndpointServiceId.NotFound",
+                        "AccessDenied",
+                        "UnauthorizedOperation",
                     ):
                         logger.warning(
                             f"{service.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
@@ -332,6 +344,7 @@ class VPC(AWSService):
                                 regional_client.region
                             ]
                             public = False
+                            public_ipv6 = False
                             nat_gateway = False
                             route_tables_for_subnet = (
                                 regional_client_for_subnet.describe_route_tables(
@@ -359,14 +372,30 @@ class VPC(AWSService):
                                 "RouteTables"
                             ):
                                 for route in route_table.get("Routes"):
-                                    if (
+                                    # ``igw-*`` is a full internet gateway; the
+                                    # egress-only variant is ``eigw-*`` and must
+                                    # NOT match (outbound-only, does not make the
+                                    # subnet reachable from the Internet).
+                                    is_igw = (
                                         "GatewayId" in route
-                                        and "igw" in route["GatewayId"]
+                                        and isinstance(route["GatewayId"], str)
+                                        and route["GatewayId"].startswith("igw-")
+                                    )
+                                    if (
+                                        is_igw
                                         and route.get("DestinationCidrBlock", "")
                                         == "0.0.0.0/0"
                                     ):
                                         # If the route table has a default route to an internet gateway, the subnet is public
                                         public = True
+                                    if (
+                                        is_igw
+                                        and route.get("DestinationIpv6CidrBlock", "")
+                                        == "::/0"
+                                    ):
+                                        # ::/0 → IGW makes the subnet reachable
+                                        # from the public IPv6 Internet.
+                                        public_ipv6 = True
                                     if "NatGatewayId" in route:
                                         nat_gateway = True
                             subnet_name = ""
@@ -384,6 +413,7 @@ class VPC(AWSService):
                                 region=regional_client.region,
                                 availability_zone=subnet["AvailabilityZone"],
                                 public=public,
+                                public_ipv6=public_ipv6,
                                 nat_gateway=nat_gateway,
                                 tags=subnet.get("Tags"),
                                 mapPublicIpOnLaunch=subnet["MapPublicIpOnLaunch"],
@@ -442,6 +472,7 @@ class VpcSubnet(BaseModel):
     cidr_block: Optional[str]
     availability_zone: str
     public: bool
+    public_ipv6: bool = False
     in_use: bool = False
     nat_gateway: bool
     region: str

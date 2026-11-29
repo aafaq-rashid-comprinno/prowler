@@ -1,13 +1,19 @@
 from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Optional, Union
+from typing import ClassVar, Optional, Union
 
 from botocore.client import ClientError
 from pydantic.v1 import BaseModel
 
 from prowler.lib.logger import logger
+from prowler.lib.resource_limit import (
+    get_resource_scan_limit,
+    limit_resources,
+)
 from prowler.lib.scan_filters.scan_filters import is_resource_filtered
 from prowler.providers.aws.lib.service.service import AWSService
+
+DESCRIBE_IMAGES_IMAGE_IDS_BATCH_SIZE = 200
 
 
 class EC2(AWSService):
@@ -21,27 +27,49 @@ class EC2(AWSService):
         self.security_groups = {}
         self.regions_with_sgs = []
         self.__threading_call__(self._describe_security_groups)
+        self.managed_prefix_lists = {}
+        self.__threading_call__(self._describe_managed_prefix_lists)
         self.network_acls = {}
         self.__threading_call__(self._describe_network_acls)
         self.snapshots = []
         self.volumes_with_snapshots = {}
         self.regions_with_snapshots = {}
+        # Snapshots are listed first, then limited after per-region snapshot
+        # presence is derived and before public status is hydrated.
+        self.snapshot_limit = get_resource_scan_limit(
+            self.audit_config, "max_ebs_snapshots"
+        )
         self.__threading_call__(self._describe_snapshots)
-        self.__threading_call__(self._determine_public_snapshots, self.snapshots)
         self.network_interfaces = {}
         self.__threading_call__(self._describe_network_interfaces)
         self.images = []
+        self.images_by_id = {}
+        # Provenance of the AMIs instances run that ``Owners=["self"]`` did
+        # not return, looked up by id: Amazon's, marketplace, community and
+        # vendor accounts (such as a Linux distribution's), and own AMIs the
+        # resource filter left out. Only for matching an instance to its
+        # image; ``images`` keeps holding just this account's and Amazon's
+        # AMIs that the filter keeps, so checks on owned AMIs never judge
+        # somebody else's.
+        self.instance_images_by_id = {}
+        # AMI ids whose lookup failed (permissions, throttling), as opposed to
+        # AMIs that no longer exist: a check must not pass what it never saw.
+        self.image_lookup_failures = set()
         self.__threading_call__(self._describe_images)
         self.volumes = []
         self.__threading_call__(self._describe_volumes)
         self.attributes_for_regions = {}
         self.__threading_call__(self._get_resources_for_regions)
+        self._select_snapshots_for_analysis()
+        self.__threading_call__(self._determine_public_snapshots, self.snapshots)
         self.ebs_encryption_by_default = []
         self.__threading_call__(self._get_ebs_encryption_settings)
         self.elastic_ips = []
         self.__threading_call__(self._describe_ec2_addresses)
         self.ebs_block_public_access_snapshots_states = []
         self.__threading_call__(self._get_snapshot_block_public_access_state)
+        self.ami_block_public_access_states = []
+        self.__threading_call__(self._get_ami_block_public_access_state)
         self.instance_metadata_defaults = []
         self.__threading_call__(self._get_instance_metadata_defaults)
         self.launch_templates = []
@@ -71,11 +99,14 @@ class EC2(AWSService):
                         if not self.audit_resources or (
                             is_resource_filtered(arn, self.audit_resources)
                         ):
-                            enis = []
+                            enis, ipv6_addresses = [], []
                             for eni in instance.get("NetworkInterfaces", []):
                                 network_interface_id = eni.get("NetworkInterfaceId")
                                 if network_interface_id:
                                     enis.append(network_interface_id)
+                                for ipv6 in eni.get("Ipv6Addresses", []):
+                                    if ipv6.get("Ipv6Address"):
+                                        ipv6_addresses.append(ipv6["Ipv6Address"])
                             self.instances.append(
                                 Instance(
                                     id=instance["InstanceId"],
@@ -85,6 +116,9 @@ class EC2(AWSService):
                                     type=instance["InstanceType"],
                                     image_id=instance["ImageId"],
                                     launch_time=instance["LaunchTime"],
+                                    state_transition_reason=instance.get(
+                                        "StateTransitionReason"
+                                    ),
                                     private_dns=instance["PrivateDnsName"],
                                     private_ip=instance.get("PrivateIpAddress"),
                                     public_dns=instance.get("PublicDnsName"),
@@ -106,9 +140,17 @@ class EC2(AWSService):
                                     ],
                                     subnet_id=instance.get("SubnetId", ""),
                                     network_interfaces=enis,
+                                    ipv6_addresses=ipv6_addresses,
                                     virtualization_type=instance.get(
                                         "VirtualizationType"
                                     ),
+                                    enclaves_enabled=instance.get(
+                                        "EnclaveOptions", {}
+                                    ).get("Enabled", False),
+                                    hibernation_enabled=instance.get(
+                                        "HibernationOptions", {}
+                                    ).get("Configured", False),
+                                    platform=instance.get("Platform"),
                                     tags=instance.get("Tags"),
                                 )
                             )
@@ -147,6 +189,42 @@ class EC2(AWSService):
                         )
                         if sg["GroupName"] != "default":
                             self.regions_with_sgs.append(regional_client.region)
+        except Exception as error:
+            logger.error(
+                f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+
+    def _describe_managed_prefix_lists(self, regional_client):
+        try:
+            describe_managed_prefix_lists_paginator = regional_client.get_paginator(
+                "describe_managed_prefix_lists"
+            )
+            for page in describe_managed_prefix_lists_paginator.paginate():
+                for prefix_list in page["PrefixLists"]:
+                    # AWS-managed prefix lists hold AWS service ranges, not the internet
+                    if prefix_list.get("OwnerId") == "AWS":
+                        continue
+                    try:
+                        entries = []
+                        entries_pages = regional_client.get_paginator(
+                            "get_managed_prefix_list_entries"
+                        ).paginate(PrefixListId=prefix_list["PrefixListId"])
+                        for entries_page in entries_pages:
+                            for entry in entries_page["Entries"]:
+                                entries.append(entry["Cidr"])
+                        self.managed_prefix_lists[prefix_list["PrefixListId"]] = (
+                            ManagedPrefixList(
+                                id=prefix_list["PrefixListId"],
+                                arn=prefix_list["PrefixListArn"],
+                                name=prefix_list.get("PrefixListName", ""),
+                                region=regional_client.region,
+                                entries=entries,
+                            )
+                        )
+                    except Exception as error:
+                        logger.error(
+                            f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                        )
         except Exception as error:
             logger.error(
                 f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
@@ -207,6 +285,7 @@ class EC2(AWSService):
                                 arn=arn,
                                 region=regional_client.region,
                                 encrypted=snapshot.get("Encrypted", False),
+                                start_time=snapshot.get("StartTime"),
                                 tags=snapshot.get("Tags"),
                                 volume=snapshot["VolumeId"],
                             )
@@ -242,6 +321,18 @@ class EC2(AWSService):
             logger.error(
                 f"{error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
+
+    def _select_snapshots_for_analysis(self):
+        self.snapshots = list(
+            limit_resources(
+                sorted(
+                    self.snapshots,
+                    key=lambda s: (s.start_time.timestamp() if s.start_time else 0.0),
+                    reverse=True,
+                ),
+                self.snapshot_limit,
+            )
+        )
 
     def _describe_network_interfaces(self, regional_client):
         try:
@@ -349,35 +440,128 @@ class EC2(AWSService):
 
     def _describe_images(self, regional_client):
         try:
-            for owner in ["self", "amazon"]:
-                try:
-                    for image in regional_client.describe_images(
-                        Owners=[owner], IncludeDeprecated=True
-                    )["Images"]:
-                        arn = f"arn:{self.audited_partition}:ec2:{regional_client.region}:{self.audited_account}:image/{image['ImageId']}"
-                        if not self.audit_resources or (
-                            is_resource_filtered(arn, self.audit_resources)
-                        ):
-                            self.images.append(
-                                Image(
-                                    id=image["ImageId"],
-                                    arn=arn,
-                                    name=image.get("Name", ""),
-                                    public=image.get("Public", False),
-                                    region=regional_client.region,
-                                    tags=image.get("Tags"),
-                                    deprecation_time=image.get("DeprecationTime"),
-                                    owner=owner,
-                                )
-                            )
-                except Exception as error:
-                    logger.error(
-                        f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
-                    )
+            try:
+                for image in regional_client.describe_images(
+                    Owners=["self"], IncludeDeprecated=True
+                )["Images"]:
+                    self._add_image(image, regional_client.region, "self")
+            except Exception as error:
+                logger.error(
+                    f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                )
+
+            amazon_image_ids = sorted(
+                {
+                    instance.image_id
+                    for instance in self.instances
+                    if instance.region == regional_client.region
+                    and instance.image_id
+                    and instance.image_id not in self.images_by_id
+                }
+            )
+
+            for image_batch in self._get_image_id_batches(amazon_image_ids):
+                for image in self._describe_images_by_id(regional_client, image_batch):
+                    if self._is_amazon_image(image):
+                        owner = "amazon"
+                    elif image.get("OwnerId") == self.audited_account:
+                        # An own AMI the resource filter or a failed
+                        # ``Owners=["self"]`` call left for this lookup.
+                        owner = "self"
+                    else:
+                        owner = "third_party"
+                    if owner == "amazon":
+                        self._add_image(image, regional_client.region, owner)
+                    # Provenance survives a resource filter that leaves the
+                    # AMI itself out of ``images``.
+                    self._add_instance_image(image, regional_client.region, owner)
         except Exception as error:
             logger.error(
                 f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
+
+    def _add_image(self, image, region, owner):
+        arn = f"arn:{self.audited_partition}:ec2:{region}:{self.audited_account}:image/{image['ImageId']}"
+        if not self.audit_resources or (
+            is_resource_filtered(arn, self.audit_resources)
+        ):
+            ec2_image = Image(
+                id=image["ImageId"],
+                arn=arn,
+                name=image.get("Name", ""),
+                public=image.get("Public", False),
+                region=region,
+                tags=image.get("Tags"),
+                deprecation_time=image.get("DeprecationTime"),
+                owner=owner,
+                owner_id=image.get("OwnerId", ""),
+                description=image.get("Description", ""),
+            )
+            self.images.append(ec2_image)
+            self.images_by_id[ec2_image.id] = ec2_image
+
+    def _add_instance_image(self, image, region, owner="third_party"):
+        """Record an AMI an instance runs, for provenance only."""
+        owner_id = image.get("OwnerId", "")
+        self.instance_images_by_id[image["ImageId"]] = Image(
+            id=image["ImageId"],
+            arn=f"arn:{self.audited_partition}:ec2:{region}:{owner_id}:image/{image['ImageId']}",
+            name=image.get("Name", ""),
+            public=image.get("Public", False),
+            region=region,
+            tags=image.get("Tags"),
+            deprecation_time=image.get("DeprecationTime"),
+            owner=owner,
+            owner_id=owner_id,
+            description=image.get("Description", ""),
+        )
+
+    def image_for_instance(self, instance) -> Optional["Image"]:
+        """The AMI an instance was launched from, whoever published it."""
+        return self.images_by_id.get(
+            instance.image_id
+        ) or self.instance_images_by_id.get(instance.image_id)
+
+    def _describe_images_by_id(self, regional_client, image_ids):
+        try:
+            return regional_client.describe_images(
+                ImageIds=image_ids, IncludeDeprecated=True
+            )["Images"]
+        except ClientError as error:
+            # NotFound, Unavailable (deregistered) and Malformed name one bad
+            # id: split the batch so the other AMIs are still described.
+            if error.response["Error"]["Code"].startswith("InvalidAMIID."):
+                if len(image_ids) == 1:
+                    logger.warning(
+                        f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                    )
+                    return []
+
+                midpoint = len(image_ids) // 2
+                return self._describe_images_by_id(
+                    regional_client, image_ids[:midpoint]
+                ) + self._describe_images_by_id(regional_client, image_ids[midpoint:])
+
+            logger.error(
+                f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+            self.image_lookup_failures.update(image_ids)
+            return []
+        except Exception as error:
+            self.image_lookup_failures.update(image_ids)
+            logger.error(
+                f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+            return []
+
+    @staticmethod
+    def _get_image_id_batches(image_ids):
+        for index in range(0, len(image_ids), DESCRIBE_IMAGES_IMAGE_IDS_BATCH_SIZE):
+            yield image_ids[index : index + DESCRIBE_IMAGES_IMAGE_IDS_BATCH_SIZE]
+
+    @staticmethod
+    def _is_amazon_image(image):
+        return image.get("ImageOwnerAlias") == "amazon"
 
     def _describe_volumes(self, regional_client):
         try:
@@ -467,6 +651,21 @@ class EC2(AWSService):
                         "State"
                     ],
                     snapshots=snapshots_in_region,
+                    region=regional_client.region,
+                )
+            )
+        except Exception as error:
+            logger.error(
+                f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+
+    def _get_ami_block_public_access_state(self, regional_client):
+        try:
+            self.ami_block_public_access_states.append(
+                AmiBlockPublicAccess(
+                    status=regional_client.get_image_block_public_access_state()[
+                        "ImageBlockPublicAccessState"
+                    ],
                     region=regional_client.region,
                 )
             )
@@ -664,10 +863,12 @@ class Instance(BaseModel):
     type: str
     image_id: str
     launch_time: datetime
+    state_transition_reason: Optional[str] = None
     private_dns: str
     private_ip: Optional[str]
     public_dns: Optional[str]
     public_ip: Optional[str]
+    sensitive_fields: ClassVar[tuple[str, ...]] = ("user_data",)
     user_data: Optional[str]
     http_tokens: Optional[str]
     http_endpoint: Optional[str]
@@ -676,7 +877,11 @@ class Instance(BaseModel):
     subnet_id: str
     instance_profile: Optional[dict]
     network_interfaces: Optional[list]
+    ipv6_addresses: list[str] = []
     virtualization_type: Optional[str]
+    enclaves_enabled: Optional[bool] = False
+    hibernation_enabled: Optional[bool] = False
+    platform: Optional[str] = None
     tags: Optional[list] = []
 
 
@@ -686,6 +891,7 @@ class Snapshot(BaseModel):
     region: str
     encrypted: bool
     public: bool = False
+    start_time: Optional[datetime] = None
     tags: Optional[list] = []
     volume: Optional[str]
 
@@ -731,6 +937,16 @@ class SecurityGroup(BaseModel):
     tags: Optional[list] = []
 
 
+class ManagedPrefixList(BaseModel):
+    """Customer managed prefix list and the CIDRs of its entries."""
+
+    id: str
+    arn: str
+    name: str
+    region: str
+    entries: list[str]
+
+
 class NetworkACL(BaseModel):
     id: str
     arn: str
@@ -760,6 +976,10 @@ class Image(BaseModel):
     owner: str
     region: str
     tags: Optional[list] = []
+    #: The publishing account id; ``owner`` is a label ("self", "amazon",
+    #: "third_party") for which of this service's lists the image sits in.
+    owner_id: str = ""
+    description: str = ""
 
 
 class EbsEncryptionByDefault(BaseModel):
@@ -774,6 +994,11 @@ class EbsSnapshotBlockPublicAccess(BaseModel):
     region: str
 
 
+class AmiBlockPublicAccess(BaseModel):
+    status: str
+    region: str
+
+
 class InstanceMetadataDefaults(BaseModel):
     http_tokens: Optional[str]
     instances: bool
@@ -781,6 +1006,7 @@ class InstanceMetadataDefaults(BaseModel):
 
 
 class TemplateData(BaseModel):
+    sensitive_fields: ClassVar[tuple[str, ...]] = ("user_data",)
     user_data: str
     network_interfaces: Optional[list[NetworkInterface]]
     associate_public_ip_address: Optional[bool]

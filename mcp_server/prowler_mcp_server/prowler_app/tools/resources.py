@@ -1,4 +1,4 @@
-"""Cloud Resources tools for Prowler App MCP Server.
+"""Cloud Resources tools for Prowler MCP Server.
 
 This module provides tools for searching, viewing, and analyzing cloud resources
 across all providers.
@@ -6,13 +6,16 @@ across all providers.
 
 from typing import Any
 
+from pydantic import Field
+
+from prowler_mcp_server.lib.types import NonBlankStr
 from prowler_mcp_server.prowler_app.models.resources import (
     DetailedResource,
+    ResourceEventsResponse,
     ResourcesListResponse,
     ResourcesMetadataResponse,
 )
 from prowler_mcp_server.prowler_app.tools.base import BaseTool
-from pydantic import Field
 
 
 class ResourcesTools(BaseTool):
@@ -84,7 +87,7 @@ class ResourcesTools(BaseTool):
 
         IMPORTANT: This tool returns LIGHTWEIGHT resource information. Use this for fast searching
         and filtering across many resources. For complete configuration details, metadata, and finding
-        relationships, use prowler_app_get_resource on specific resources of interest.
+        relationships, use prowler_get_resource on specific resources of interest.
 
         This is the primary tool for browsing resources with rich filtering capabilities.
         Returns current state by default (latest scan per provider). Specify dates to query
@@ -100,16 +103,16 @@ class ResourcesTools(BaseTool):
         - With dates: queries historical resource state (2-day maximum range between date_from and date_to)
 
         Each resource includes:
-        - Core identification: id (UUID for prowler_app_get_resource), uid, name
+        - Core identification: id (UUID for prowler_get_resource), uid, name
         - Location context: region, service, type
         - Security context: failed_findings_count (number of active security issues)
         - Tags: tags associated with the resource
 
         Useful Workflow:
         1. Use this tool to search and filter resources by provider, region, service, tags, etc.
-        2. Use prowler_app_get_resource with the resource 'id' to get complete configuration and metadata
-        3. Use prowler_app_search_security_findings to find security issues for specific resources
-        4. Use prowler_app_get_finding_details to get details about the security issues for specific resources
+        2. Use prowler_get_resource with the resource 'id' to get complete configuration and metadata
+        3. Use prowler_search_security_findings to find security issues for specific resources
+        4. Use prowler_get_finding_details to get details about the security issues for specific resources
         """
         # Validate page_size parameter
         self.api_client.validate_page_size(page_size)
@@ -121,11 +124,11 @@ class ResourcesTools(BaseTool):
 
         if date_range is None:
             # No dates provided - use latest resources endpoint
-            endpoint = "/api/v1/resources/latest"
+            endpoint = "/resources/latest"
             params = {}
         else:
             # Dates provided - use historical resources endpoint
-            endpoint = "/api/v1/resources"
+            endpoint = "/resources"
             params = {
                 "filter[updated_at__gte]": date_range[0],
                 "filter[updated_at__lte]": date_range[1],
@@ -174,20 +177,20 @@ class ResourcesTools(BaseTool):
 
     async def get_resource(
         self,
-        resource_id: str = Field(
-            description="Prowler's internal UUID (v4) for the resource to retrieve, generated when the resource was discovered in the system. Use `prowler_app_list_resources` tool to find the right ID"
+        resource_id: NonBlankStr = Field(
+            description="Prowler's internal UUID (v4) for the resource to retrieve, generated when the resource was discovered in the system. Use `prowler_list_resources` tool to find the right ID"
         ),
     ) -> dict[str, Any]:
         """Retrieve comprehensive details about a specific resource by its ID.
 
         IMPORTANT: This tool provides COMPLETE resource details with all available information.
-        Use this after finding a specific resource via prowler_app_list_resources.
+        Use this after finding a specific resource via prowler_list_resources.
 
-        This tool provides ALL information that prowler_app_list_resources returns PLUS:
+        This tool provides ALL information that prowler_list_resources returns PLUS:
 
         1. Configuration Details:
            - metadata: Provider-specific configuration (tags, policies, encryption settings, network rules)
-           - partition: Provider-specific partition/region grouping (e.g., aws, aws-cn, aws-us-gov for AWS)
+           - partition: Provider-specific partition/region grouping (e.g., aws, aws-cn, aws-eusc, aws-us-gov for AWS)
 
         2. Temporal Tracking:
            - inserted_at: When Prowler first discovered this resource
@@ -195,20 +198,19 @@ class ResourcesTools(BaseTool):
 
         3. Security Relationships:
            - finding_ids: Prowler's internal UUIDs (v4) of all security findings associated with this resource
-           - Use prowler_app_get_finding_details on these IDs to get remediation guidance
+           - Use prowler_get_finding_details on these IDs to get remediation guidance
 
         Useful Workflow:
-        1. Use prowler_app_list_resources to browse and filter across many resources
+        1. Use prowler_list_resources to browse and filter across many resources
         2. Use this tool to drill down into specific resources of interest
-        3. Use prowler_app_get_finding_details to get details about the security issues for specific resources
+        3. Use prowler_get_finding_details to get details about the security issues for specific resources
         """
         params = {}
 
         # Get API response and transform to detailed format
         api_response = await self.api_client.get(
-            f"/api/v1/resources/{resource_id}", params=params
+            f"/resources/{resource_id}", params=params
         )
-        self.logger.info(f"API response: {api_response}")
         detailed_resource = DetailedResource.from_api_response(
             api_response.get("data", {})
         )
@@ -265,13 +267,13 @@ class ResourcesTools(BaseTool):
 
         if date_range is None:
             # No dates provided - use latest metadata endpoint
-            metadata_endpoint = "/api/v1/resources/metadata/latest"
-            list_endpoint = "/api/v1/resources/latest"
+            metadata_endpoint = "/resources/metadata/latest"
+            list_endpoint = "/resources/latest"
             params = {}
         else:
             # Dates provided - use historical endpoints
-            metadata_endpoint = "/api/v1/resources/metadata"
-            list_endpoint = "/api/v1/resources"
+            metadata_endpoint = "/resources/metadata"
+            list_endpoint = "/resources"
             params = {
                 "filter[updated_at__gte]": date_range[0],
                 "filter[updated_at__lte]": date_range[1],
@@ -343,3 +345,62 @@ class ResourcesTools(BaseTool):
 
         report = "\n".join(report_lines)
         return {"report": report}
+
+    async def get_resource_events(
+        self,
+        resource_id: NonBlankStr = Field(
+            description="Prowler's internal UUID (v4) for the resource. Use `prowler_list_resources` to find the right ID, or get it from a finding's resource relationship via `prowler_get_finding_details`."
+        ),
+        lookback_days: int = Field(
+            default=90,
+            ge=1,
+            le=90,
+            description="How many days back to search for events. Range: 1-90. Default: 90.",
+        ),
+        page_size: int = Field(
+            default=50,
+            ge=1,
+            le=50,
+            description="Number of events to return. Range: 1-50. Default: 50.",
+        ),
+        include_read_events: bool = Field(
+            default=False,
+            description="Include read-only API calls (e.g., Describe*, Get*, List*). Default: false (write/modify events only).",
+        ),
+    ) -> dict[str, Any]:
+        """Get the timeline of cloud API actions performed on a specific resource.
+
+        IMPORTANT: Currently only available for AWS resources. Uses CloudTrail to retrieve
+        the modification history of a resource, showing who did what and when.
+
+        Each event includes:
+        - What happened: event_name (e.g., PutBucketPolicy), event_source (e.g., s3.amazonaws.com)
+        - Who did it: actor, actor_type, actor_uid
+        - From where: source_ip_address, user_agent
+        - What changed: request_data, response_data (full API payloads)
+        - Errors: error_code, error_message (if the action failed)
+
+        Use cases:
+        - Investigating security incidents (who modified this resource?)
+        - Change tracking and audit trails
+        - Understanding resource configuration drift
+        - Identifying unauthorized or unexpected modifications
+
+        Workflows:
+        1. Resource browsing: prowler_list_resources → find resource → this tool for event history
+        2. Incident investigation: prowler_get_finding_details → get resource ID from finding → this tool to identify who caused the issue, what they changed, and when
+        """
+        params = {
+            "lookback_days": lookback_days,
+            "page[size]": page_size,
+            "include_read_events": include_read_events,
+        }
+
+        clean_params = self.api_client.build_filter_params(params)
+
+        api_response = await self.api_client.get(
+            f"/resources/{resource_id}/events", params=clean_params
+        )
+        events_response = ResourceEventsResponse.from_api_response(api_response)
+
+        return events_response.model_dump()

@@ -1,5 +1,10 @@
+import { isCloud } from "@/lib/shared/env";
 import { RolePermissionAttributes } from "@/types/users";
 
+/**
+ * Check if a user is owner of any organization and has manage_account permission.
+ * Currently unused — kept as a utility for future use outside the profile page.
+ */
 export const isUserOwnerAndHasManageAccount = (
   roles: any[],
   memberships: any[],
@@ -26,6 +31,8 @@ export const isUserOwnerAndHasManageAccount = (
  * @returns The permissions for the user role
  */
 export const getRolePermissions = (attributes: RolePermissionAttributes) => {
+  const isCloudEnvironment = isCloud();
+
   const permissions = [
     {
       key: "manage_users",
@@ -53,6 +60,25 @@ export const getRolePermissions = (attributes: RolePermissionAttributes) => {
       label: "Manage Integrations",
       enabled: attributes.manage_integrations,
     },
+    ...(isCloudEnvironment
+      ? [
+          {
+            key: "manage_alerts",
+            label: "Manage Alerts",
+            enabled: attributes.manage_alerts ?? false,
+          },
+          {
+            key: "manage_lighthouse_ai_configuration",
+            label: "Manage Lighthouse AI",
+            enabled: attributes.manage_lighthouse_ai_configuration ?? false,
+          },
+          {
+            key: "manage_registry",
+            label: "Manage Registry",
+            enabled: attributes.manage_registry === true,
+          },
+        ]
+      : []),
     {
       key: "unlimited_visibility",
       label: "Unlimited Visibility",

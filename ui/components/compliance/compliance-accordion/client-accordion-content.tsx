@@ -1,105 +1,99 @@
 "use client";
 
+import { AlertTriangle } from "lucide-react";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
 
-import { getFindings } from "@/actions/findings/findings";
 import {
-  ColumnFindings,
+  loadFindingTriageDetail,
+  loadLatestFindingTriageNote,
+} from "@/actions/findings";
+import {
+  getStandaloneFindingColumns,
   SkeletonTableFindings,
 } from "@/components/findings/table";
-import { Accordion } from "@/components/ui/accordion/Accordion";
-import { DataTable } from "@/components/ui/table";
-import { createDict } from "@/lib";
+import { Alert, AlertDescription, Button } from "@/components/shadcn";
+import { Accordion } from "@/components/shadcn/accordion/Accordion";
+import { DataTable } from "@/components/shadcn/table";
+import { FINDINGS_DEFAULT_SORT, MUTED_FILTER } from "@/lib";
+import { INVALID_CONFIG_NOTE } from "@/lib/compliance/commons";
 import { getComplianceMapper } from "@/lib/compliance/compliance-mapper";
-import { Requirement } from "@/types/compliance";
-import { FindingProps, FindingsResponse } from "@/types/components";
+import { shouldRefreshAfterTriageUpdate } from "@/lib/finding-triage";
+import { updateFindingTriageOrThrow } from "@/lib/finding-triage-update";
+import { CheckProviderTypesMap, Requirement } from "@/types/compliance";
+import type { UpdateFindingTriageInput } from "@/types/findings-triage";
+
+import { ChecksWithProviders } from "./checks-with-providers";
+import { useRequirementFindings } from "./use-requirement-findings";
 
 interface ClientAccordionContentProps {
   requirement: Requirement;
-  scanId: string;
+  /** Single scan (per-scan compliance view). Ignored when `scanIds` is set. */
+  scanId?: string;
+  /** All scans to query at once (cross-provider view). */
+  scanIds?: string[];
   framework: string;
   disableFindings?: boolean;
+  /** When set, the checks list labels each check with its provider icons. */
+  checkProviders?: CheckProviderTypesMap;
 }
 
 export const ClientAccordionContent = ({
   requirement,
   framework,
   scanId,
+  scanIds,
   disableFindings = false,
+  checkProviders,
 }: ClientAccordionContentProps) => {
-  const [findings, setFindings] = useState<FindingsResponse | null>(null);
-  const [expandedFindings, setExpandedFindings] = useState<FindingProps[]>([]);
   const searchParams = useSearchParams();
   const pageNumber = searchParams.get("page") || "1";
+  const pageSize = searchParams.get("pageSize") || "10";
   const complianceId = searchParams.get("complianceId");
-  const defaultSort = "severity,status,-inserted_at";
-  const sort = searchParams.get("sort") || defaultSort;
-  const loadedPageRef = useRef<string | null>(null);
-  const loadedSortRef = useRef<string | null>(null);
-  const isExpandedRef = useRef(false);
+  const openFindingId = searchParams.get("id");
+  const sort = searchParams.get("sort") || FINDINGS_DEFAULT_SORT;
   const region = searchParams.get("filter[region__in]") || "";
+  // Respect the user's muted preference from the URL; default to EXCLUDE
+  // so the requirement view stays consistent with every other findings
+  // surface in the app (findings page, resource drawer, overview widgets).
+  const mutedFilter = searchParams.get("filter[muted]") || MUTED_FILTER.EXCLUDE;
 
-  useEffect(() => {
-    async function loadFindings() {
-      if (
-        !disableFindings &&
-        requirement.check_ids?.length > 0 &&
-        requirement.status !== "No findings" &&
-        (loadedPageRef.current !== pageNumber ||
-          loadedSortRef.current !== sort ||
-          !isExpandedRef.current)
-      ) {
-        loadedPageRef.current = pageNumber;
-        loadedSortRef.current = sort;
-        isExpandedRef.current = true;
+  const checks = requirement.check_ids || [];
+  const resolvedScanIds = scanIds ?? (scanId ? [scanId] : []);
 
-        try {
-          const checkIds = requirement.check_ids;
-          const encodedSort = sort.replace(/^\+/, "");
-          const findingsData = await getFindings({
-            filters: {
-              "filter[check_id__in]": checkIds.join(","),
-              "filter[scan]": scanId,
-              ...(region && { "filter[region__in]": region }),
-            },
-            page: parseInt(pageNumber, 10),
-            sort: encodedSort,
-          });
+  const {
+    findings,
+    expandedFindings,
+    isLoading,
+    error,
+    patchTriageUpdate,
+    reload,
+  } = useRequirementFindings({
+    enabled:
+      !disableFindings &&
+      checks.length > 0 &&
+      requirement.status !== "No findings",
+    checkIds: checks,
+    scanIds: resolvedScanIds,
+    pageNumber,
+    pageSize,
+    sort,
+    region,
+    mutedFilter,
+  });
 
-          setFindings(findingsData);
+  const handleTriageUpdate = async (input: UpdateFindingTriageInput) => {
+    const result = await updateFindingTriageOrThrow(input);
 
-          if (findingsData?.data) {
-            // Create dictionaries for resources, scans, and providers
-            const resourceDict = createDict("resources", findingsData);
-            const scanDict = createDict("scans", findingsData);
-            const providerDict = createDict("providers", findingsData);
-
-            // Expand each finding with its corresponding resource, scan, and provider
-            const expandedData = findingsData.data.map(
-              (finding: FindingProps) => {
-                const scan = scanDict[finding.relationships?.scan?.data?.id];
-                const resource =
-                  resourceDict[finding.relationships?.resources?.data?.[0]?.id];
-                const provider =
-                  providerDict[scan?.relationships?.provider?.data?.id];
-
-                return {
-                  ...finding,
-                  relationships: { scan, resource, provider },
-                };
-              },
-            );
-            setExpandedFindings(expandedData);
-          }
-        } catch (error) {
-          console.error("Error loading findings:", error);
-        }
-      }
+    // Mutelist-shortcut statuses mute the finding server-side; refetch so the
+    // list honors the muted filter, matching the resource drawer behavior.
+    if (shouldRefreshAfterTriageUpdate(input)) {
+      reload();
+      return result;
     }
 
-    loadFindings();
-  }, [requirement, scanId, pageNumber, sort, region, disableFindings]);
+    patchTriageUpdate(input);
+    return result;
+  };
 
   const renderDetails = () => {
     if (!complianceId) {
@@ -123,13 +117,19 @@ export const ClientAccordionContent = ({
     );
   }
 
-  const checks = requirement.check_ids || [];
   const checksList = (
     <div className="flex items-center px-2 text-sm">
       <div className="w-full flex-col">
         <div className="mt-[-8px] mb-1 h-1 w-full border-b border-gray-200 dark:border-gray-800" />
         <span className="text-gray-600 dark:text-gray-200" aria-label="Checks">
-          {checks.join(", ")}
+          {checkProviders ? (
+            <ChecksWithProviders
+              checks={checks}
+              checkProviders={checkProviders}
+            />
+          ) : (
+            checks.join(", ")
+          )}
         </span>
       </div>
     </div>
@@ -140,7 +140,7 @@ export const ClientAccordionContent = ({
       key: "checks",
       title: (
         <div className="flex items-center gap-2">
-          <span className="text-primary">{checks.length}</span>
+          <span className="text-button-primary">{checks.length}</span>
           {checks.length > 1 ? <span>Checks</span> : <span>Check</span>}
         </div>
       ),
@@ -149,7 +149,26 @@ export const ClientAccordionContent = ({
   ];
 
   const renderFindingsTable = () => {
-    if (findings === null && requirement.status !== "MANUAL") {
+    if (error) {
+      return (
+        <Alert variant="error" className="mt-3">
+          <AlertTriangle />
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <span>{error}</span>
+            <Button
+              variant="link"
+              size="link-sm"
+              className="h-auto p-0"
+              onClick={reload}
+            >
+              Try again
+            </Button>
+          </AlertDescription>
+        </Alert>
+      );
+    }
+
+    if (isLoading && requirement.status !== "MANUAL") {
       return <SkeletonTableFindings />;
     }
 
@@ -159,9 +178,13 @@ export const ClientAccordionContent = ({
           <h4 className="mb-2 text-sm font-medium">Findings</h4>
 
           <DataTable
-            // Remove the updated_at column as compliance is for the last scan
-            columns={ColumnFindings.filter((_, index) => index !== 7)}
-            data={expandedFindings || []}
+            columns={getStandaloneFindingColumns({
+              openFindingId,
+              onTriageUpdateAction: handleTriageUpdate,
+              onTriageNoteLoadAction: loadLatestFindingTriageNote,
+              onTriageDetailLoadAction: loadFindingTriageDetail,
+            })}
+            data={expandedFindings}
             metadata={findings?.meta}
             disableScroll={true}
           />
@@ -178,6 +201,13 @@ export const ClientAccordionContent = ({
 
   return (
     <div className="w-full">
+      {requirement.invalid_config && (
+        <Alert variant="warning" className="mb-3">
+          <AlertTriangle />
+          <AlertDescription>{INVALID_CONFIG_NOTE}</AlertDescription>
+        </Alert>
+      )}
+
       {renderDetails()}
 
       {checks.length > 0 && (
@@ -186,7 +216,7 @@ export const ClientAccordionContent = ({
             items={accordionChecksItems}
             variant="light"
             defaultExpandedKeys={[""]}
-            className="dark:bg-prowler-blue-400 rounded-lg bg-gray-50"
+            className="dark:bg-bg-neutral-secondary rounded-lg bg-gray-50"
           />
         </div>
       )}

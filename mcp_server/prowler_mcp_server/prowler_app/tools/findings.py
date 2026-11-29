@@ -1,4 +1,4 @@
-"""Security Findings tools for Prowler App MCP Server.
+"""Security Findings tools for Prowler MCP Server.
 
 This module provides tools for searching, viewing, and analyzing security findings
 across all cloud providers.
@@ -6,13 +6,15 @@ across all cloud providers.
 
 from typing import Any, Literal
 
+from pydantic import Field
+
+from prowler_mcp_server.lib.types import NonBlankStr
 from prowler_mcp_server.prowler_app.models.findings import (
     DetailedFinding,
     FindingsListResponse,
     FindingsOverview,
 )
 from prowler_mcp_server.prowler_app.tools.base import BaseTool
-from pydantic import Field
 
 
 class FindingsTools(BaseTool):
@@ -91,7 +93,7 @@ class FindingsTools(BaseTool):
         """Search and filter security findings across all cloud providers with rich filtering capabilities.
 
         IMPORTANT: This tool returns LIGHTWEIGHT findings. Use this for fast searching and filtering across many findings.
-        For complete details use prowler_app_get_finding_details on specific findings.
+        For complete details use prowler_get_finding_details on specific findings.
 
         Default behavior:
         - Returns latest findings from most recent scans (no date parameters needed)
@@ -110,7 +112,7 @@ class FindingsTools(BaseTool):
 
         Workflow:
         1. Use this tool to search and filter findings by severity, status, provider, service, region, etc.
-        2. Use prowler_app_get_finding_details with the finding 'id' to get complete information about the finding
+        2. Use prowler_get_finding_details with the finding 'id' to get complete information about the finding
         """
         # Validate page_size parameter
         self.api_client.validate_page_size(page_size)
@@ -122,11 +124,11 @@ class FindingsTools(BaseTool):
 
         if date_range is None:
             # No dates provided - use latest findings endpoint
-            endpoint = "/api/v1/findings/latest"
+            endpoint = "/findings/latest"
             params = {}
         else:
             # Dates provided - use historical findings endpoint
-            endpoint = "/api/v1/findings"
+            endpoint = "/findings"
             params = {
                 "filter[inserted_at__gte]": date_range[0],
                 "filter[inserted_at__lte]": date_range[1],
@@ -179,16 +181,16 @@ class FindingsTools(BaseTool):
 
     async def get_finding_details(
         self,
-        finding_id: str = Field(
+        finding_id: NonBlankStr = Field(
             description="UUID of the finding to retrieve (must be a valid UUID format, e.g., '019ac0d6-90d5-73e9-9acf-c22e256f1bac'). Returns an error if the finding ID is invalid or not found."
         ),
     ) -> dict[str, Any]:
         """Retrieve comprehensive details about a specific security finding by its ID.
 
         IMPORTANT: This tool returns COMPLETE finding details.
-        Use this after finding a specific finding via prowler_app_search_security_findings
+        Use this after finding a specific finding via prowler_search_security_findings
 
-        This tool provides ALL information that prowler_app_search_security_findings returns PLUS:
+        This tool provides ALL information that prowler_search_security_findings returns PLUS:
 
         1. Check Metadata (information about the check script that generated the finding):
            - title: Human-readable phrase used to summarize the check
@@ -216,7 +218,7 @@ class FindingsTools(BaseTool):
            - resource_ids: List of UUIDs for cloud resources associated with this finding
 
         Workflow:
-        1. Use prowler_app_search_security_findings to browse and filter findings
+        1. Use prowler_search_security_findings to browse and filter findings
         2. Use this tool with the finding 'id' to get remediation guidance and complete context
         """
         params = {
@@ -228,7 +230,7 @@ class FindingsTools(BaseTool):
 
         # Get API response and transform to detailed format
         api_response = await self.api_client.get(
-            f"/api/v1/findings/{finding_id}", params=params
+            f"/findings/{finding_id}", params=params
         )
         detailed_finding = DetailedFinding.from_api_response(
             api_response.get("data", {})
@@ -281,7 +283,7 @@ class FindingsTools(BaseTool):
 
         # Get API response and transform to simplified format
         api_response = await self.api_client.get(
-            "/api/v1/overviews/findings", params=clean_params
+            "/overviews/findings", params=clean_params
         )
         overview = FindingsOverview.from_api_response(api_response)
 

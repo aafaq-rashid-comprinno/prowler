@@ -1,6 +1,6 @@
 import { Control } from "react-hook-form";
 
-import { CustomInput } from "@/components/ui/custom";
+import { WizardInputField } from "@/components/providers/workflow/forms/fields";
 import { IacCredentials } from "@/types";
 
 export const IacCredentialsForm = ({
@@ -11,14 +11,14 @@ export const IacCredentialsForm = ({
   return (
     <>
       <div className="flex flex-col">
-        <div className="text-md text-default-foreground leading-9 font-bold">
+        <div className="text-md text-text-neutral-primary leading-9 font-bold">
           Connect via Repository
         </div>
-        <div className="text-default-500 text-sm">
+        <div className="text-text-neutral-tertiary text-sm">
           Provide an access token if the repository is private (optional).
         </div>
       </div>
-      <CustomInput
+      <WizardInputField
         control={control}
         name="access_token"
         label="Access Token (Optional)"

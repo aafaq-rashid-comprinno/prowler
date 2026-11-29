@@ -3,9 +3,11 @@
 import {
   getDateFromForTimeRange,
   type TimeRange,
-} from "@/app/(prowler)/_new-overview/severity-over-time/_constants/time-range.constants";
+} from "@/app/(prowler)/_overview/severity-over-time/_constants/time-range.constants";
 import { apiBaseUrl, getAuthHeaders } from "@/lib";
+import { appendSanitizedProviderTypeFilters } from "@/lib/provider-filters";
 import { handleApiResponse } from "@/lib/server-actions-helper";
+import type { ApiResult } from "@/types/server-actions";
 
 import { adaptSeverityTrendsResponse } from "./severity-trends.adapter";
 import {
@@ -27,21 +29,23 @@ const getFindingsSeverityTrends = async ({
 
   const url = new URL(`${apiBaseUrl}/overviews/findings_severity/timeseries`);
 
-  Object.entries(filters).forEach(([key, value]) => {
-    if (value !== undefined) {
-      url.searchParams.append(key, String(value));
-    }
-  });
+  appendSanitizedProviderTypeFilters(url, filters);
 
   try {
     const response = await fetch(url.toString(), {
       headers,
     });
 
-    const apiResponse: FindingsSeverityOverTimeResponse | undefined =
+    const apiResponse: ApiResult<FindingsSeverityOverTimeResponse> | undefined =
       await handleApiResponse(response);
 
-    if (!apiResponse?.data || !Array.isArray(apiResponse.data)) {
+    // 4xx resolves a truthy {error, status} shape — surface it as an error
+    // instead of misreporting the trend as empty.
+    if (!apiResponse || "error" in apiResponse) {
+      return { status: "error" };
+    }
+
+    if (!apiResponse.data || !Array.isArray(apiResponse.data)) {
       return { status: "empty" };
     }
 

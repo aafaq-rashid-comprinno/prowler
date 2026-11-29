@@ -1,9 +1,9 @@
 import { jwtDecode, type JwtPayload } from "jwt-decode";
+import { NextResponse } from "next/server";
 import NextAuth, {
   type DefaultSession,
   type NextAuthConfig,
   type Session,
-  User,
 } from "next-auth";
 import type { JWT } from "next-auth/jwt";
 import Credentials from "next-auth/providers/credentials";
@@ -11,10 +11,16 @@ import { z } from "zod";
 
 import { getToken, getUserByMe } from "./actions/auth";
 import { apiBaseUrl } from "./lib";
+import { UserMeError } from "./lib/auth-errors";
+import {
+  SLACK_CALLBACK_PATH,
+  SLACK_EXPIRED_CALLBACK_URL,
+} from "./lib/integrations/slack-connect-status";
 import type { RolePermissionAttributes } from "./types/users";
 
 interface CustomJwtPayload extends JwtPayload {
-  user_id: string;
+  user_id?: string; // Optional - doesn't actually exist in JWT tokens
+  sub: string; // Standard JWT subject field - contains the actual user ID
   tenant_id: string;
 }
 
@@ -50,12 +56,41 @@ const DEFAULT_PERMISSIONS: RolePermissionAttributes = {
   manage_account: false,
   manage_providers: false,
   manage_scans: false,
+  manage_ingestions: false,
   manage_integrations: false,
   manage_billing: false,
+  manage_alerts: false,
+  manage_lighthouse_ai_configuration: false,
+  manage_registry: false,
+  manage_prowler_realtime: false,
   unlimited_visibility: false,
 };
 
+const TENANT_SWITCH_ERROR = "TenantSwitchError";
+
+const NON_RETRYABLE_USER_ME_STATUSES = new Set([401, 403, 404]);
+const USER_REFRESH_TIMEOUT_MS = 5_000;
+
 type TokenUserInput = Partial<TokenUser> & { company?: string };
+
+type JwtCallback = NonNullable<NonNullable<NextAuthConfig["callbacks"]>["jwt"]>;
+type JwtCallbackParams = Parameters<JwtCallback>[0];
+
+interface JwtCallbackCredentials {
+  accessToken?: string;
+  refreshToken?: string;
+}
+
+type AuthJwtUser = JwtCallbackParams["user"] &
+  TokenUserInput &
+  JwtCallbackCredentials;
+
+interface AuthJwtCallbackParams
+  extends Omit<JwtCallbackParams, "session" | "token" | "user"> {
+  session?: Partial<ExtendedSession>;
+  token: AuthToken;
+  user: AuthJwtUser;
+}
 
 const toTokenUser = (user?: TokenUserInput): TokenUser =>
   ({
@@ -63,7 +98,7 @@ const toTokenUser = (user?: TokenUserInput): TokenUser =>
     email: user?.email ?? undefined,
     companyName: user?.companyName ?? user?.company,
     dateJoined: user?.dateJoined,
-    permissions: user?.permissions ?? { ...DEFAULT_PERMISSIONS },
+    permissions: { ...DEFAULT_PERMISSIONS, ...user?.permissions },
   }) as TokenUser;
 
 type UserMeResponse = Awaited<ReturnType<typeof getUserByMe>>;
@@ -89,7 +124,8 @@ const applyDecodedClaims = (
     target.accessTokenExpires = decodedToken.exp
       ? decodedToken.exp * 1000
       : target.accessTokenExpires;
-    target.user_id = decodedToken.user_id ?? target.user_id;
+    // Map standard JWT "sub" field to user_id
+    target.user_id = decodedToken.sub ?? target.user_id;
     target.tenant_id = decodedToken.tenant_id ?? target.tenant_id;
   } catch (decodeError) {
     // eslint-disable-next-line no-console
@@ -176,6 +212,31 @@ const refreshAccessToken = async (token: AuthToken): Promise<AuthToken> => {
       };
 
       applyDecodedClaims(nextToken, newAccessToken, "refreshed access token");
+
+      try {
+        const userMeResponse = await getUserByMe(
+          newAccessToken,
+          AbortSignal.timeout(USER_REFRESH_TIMEOUT_MS),
+        );
+        nextToken.user = tokenUserFromApi(userMeResponse);
+      } catch (error) {
+        if (
+          error instanceof UserMeError &&
+          error.status !== undefined &&
+          NON_RETRYABLE_USER_ME_STATUSES.has(error.status)
+        ) {
+          return {
+            ...nextToken,
+            accessToken: undefined,
+            refreshToken: undefined,
+            user: undefined,
+            error: "RefreshAccessTokenError",
+          };
+        }
+
+        // eslint-disable-next-line no-console
+        console.warn("Unable to refresh user after access token refresh");
+      }
 
       return nextToken;
     } catch (error) {
@@ -277,43 +338,83 @@ export const authConfig = {
   callbacks: {
     authorized({ auth, request: { nextUrl } }) {
       const isLoggedIn = !!auth?.user;
+      const sessionError = auth?.error;
       const isSignUpPage = nextUrl.pathname === "/sign-up";
       const isSignInPage = nextUrl.pathname === "/sign-in";
+      const isInvitationPage =
+        nextUrl.pathname.startsWith("/invitation/accept");
 
-      // Allow access to sign-up and sign-in pages
-      if (isSignUpPage || isSignInPage) return true;
+      // Allow access to sign-up, sign-in, and invitation pages
+      if (isSignUpPage || isSignInPage || isInvitationPage) return true;
 
       // For all other routes, require authentication
+      // Return NextResponse.redirect to preserve callbackUrl for post-login redirect
       if (!isLoggedIn) {
-        return false; // Will redirect to signIn page defined in pages config
+        const signInUrl = new URL("/sign-in", nextUrl.origin);
+        signInUrl.searchParams.set(
+          "callbackUrl",
+          nextUrl.pathname === SLACK_CALLBACK_PATH
+            ? SLACK_EXPIRED_CALLBACK_URL
+            : nextUrl.pathname + nextUrl.search,
+        );
+        // Include session error if present (e.g., RefreshAccessTokenError)
+        if (sessionError) {
+          signInUrl.searchParams.set("error", sessionError);
+        }
+        return NextResponse.redirect(signInUrl);
       }
 
       return true;
     },
 
-    jwt: async ({ token, account, user }) => {
-      const authToken = token as AuthToken;
+    jwt: async ({
+      token: authToken,
+      account,
+      user,
+      trigger,
+      session,
+    }: AuthJwtCallbackParams): Promise<AuthToken> => {
+      // Handle tenant switch: update tokens from client-side useSession().update()
+      if (trigger === "update" && session?.accessToken) {
+        const newAccessToken = session.accessToken;
+
+        try {
+          const userMeResponse = await getUserByMe(newAccessToken);
+          const nextAuthToken: AuthToken = {
+            ...authToken,
+            accessToken: newAccessToken,
+            refreshToken: session.refreshToken,
+            user: tokenUserFromApi(userMeResponse),
+            error: undefined,
+          };
+
+          applyDecodedClaims(nextAuthToken, newAccessToken, "tenant switch");
+
+          return nextAuthToken;
+        } catch (error) {
+          // eslint-disable-next-line no-console
+          console.warn("Error refreshing user after tenant switch:", error);
+          return {
+            ...authToken,
+            error: TENANT_SWITCH_ERROR,
+          };
+        }
+      }
 
       applyDecodedClaims(authToken, authToken.accessToken);
 
-      if (account && user) {
-        const signedInUser = user as User &
-          TokenUserInput & {
-            accessToken: string;
-            refreshToken: string;
-          };
-
+      if (account && user?.accessToken && user.refreshToken) {
         const nextAuthToken: AuthToken = {
           ...authToken,
-          accessToken: signedInUser.accessToken,
-          refreshToken: signedInUser.refreshToken,
-          user: toTokenUser(signedInUser),
+          accessToken: user.accessToken,
+          refreshToken: user.refreshToken,
+          user: toTokenUser(user),
           error: undefined,
         };
 
         applyDecodedClaims(
           nextAuthToken,
-          signedInUser.accessToken,
+          user.accessToken,
           "access token on sign-in",
         );
 
@@ -334,7 +435,7 @@ export const authConfig = {
       const authToken = token as AuthToken;
       const nextSession = { ...session } as ExtendedSession;
 
-      if (authToken?.error) {
+      if (authToken.error && authToken.error !== TENANT_SWITCH_ERROR) {
         nextSession.error = authToken.error;
         nextSession.user = undefined;
         nextSession.userId = undefined;
@@ -344,7 +445,8 @@ export const authConfig = {
         return nextSession;
       }
 
-      nextSession.error = undefined;
+      nextSession.error = authToken.error;
+      authToken.error = undefined;
       nextSession.userId = authToken.user_id ?? nextSession.userId;
       nextSession.tenantId = authToken.tenant_id ?? nextSession.tenantId;
       nextSession.accessToken =

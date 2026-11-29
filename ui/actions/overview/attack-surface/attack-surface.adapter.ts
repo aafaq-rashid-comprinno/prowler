@@ -1,3 +1,5 @@
+import type { ApiResult } from "@/types/server-actions";
+
 import { AttackSurfaceOverview, AttackSurfaceOverviewResponse } from "./types";
 
 const ATTACK_SURFACE_IDS = {
@@ -15,7 +17,6 @@ export interface AttackSurfaceItem {
   label: string;
   failedFindings: number;
   totalFindings: number;
-  checkIds: string[];
 }
 
 const ATTACK_SURFACE_LABELS: Record<AttackSurfaceId, string> = {
@@ -39,7 +40,6 @@ function mapAttackSurfaceItem(item: AttackSurfaceOverview): AttackSurfaceItem {
     label: ATTACK_SURFACE_LABELS[id] || item.id,
     failedFindings: item.attributes.failed_findings,
     totalFindings: item.attributes.total_findings,
-    checkIds: item.attributes.check_ids ?? [],
   };
 }
 
@@ -51,7 +51,7 @@ function mapAttackSurfaceItem(item: AttackSurfaceOverview): AttackSurfaceItem {
  * @returns An array of AttackSurfaceItem objects sorted by the predefined order
  */
 export function adaptAttackSurfaceOverview(
-  response: AttackSurfaceOverviewResponse | undefined,
+  response: ApiResult<AttackSurfaceOverviewResponse> | undefined,
 ): AttackSurfaceItem[] {
   if (!response?.data || response.data.length === 0) {
     return [];

@@ -38,8 +38,13 @@ class Databricks(AzureService):
         for subscription, client in self.clients.items():
             try:
                 workspaces[subscription] = {}
+                workspaces_list = self.list_with_rg_scope(
+                    subscription,
+                    client.workspaces.list_by_subscription,
+                    client.workspaces.list_by_resource_group,
+                )
 
-                for workspace in client.workspaces.list_by_subscription():
+                for workspace in workspaces_list:
                     workspace_parameters = getattr(workspace, "parameters", None)
                     workspace_managed_disk_encryption = getattr(
                         getattr(
@@ -62,10 +67,21 @@ class Databricks(AzureService):
                     else:
                         managed_disk_encryption = None
 
+                    enable_no_public_ip = getattr(
+                        workspace_parameters, "enable_no_public_ip", None
+                    )
                     workspaces[subscription][workspace.id] = DatabricksWorkspace(
                         id=workspace.id,
                         name=workspace.name,
                         location=workspace.location,
+                        public_network_access=getattr(
+                            workspace, "public_network_access", None
+                        ),
+                        no_public_ip_enabled=(
+                            getattr(enable_no_public_ip, "value", None)
+                            if enable_no_public_ip
+                            else None
+                        ),
                         custom_managed_vnet_id=(
                             getattr(
                                 workspace_parameters, "custom_virtual_network_id", None
@@ -76,12 +92,40 @@ class Databricks(AzureService):
                             else None
                         ),
                         managed_disk_encryption=managed_disk_encryption,
+                        private_endpoint_connection_statuses=self._private_endpoint_statuses(
+                            workspace
+                        ),
                     )
             except Exception as error:
                 logger.error(
                     f"Subscription: {subscription} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                 )
         return workspaces
+
+    @staticmethod
+    def _private_endpoint_statuses(workspace) -> list[str]:
+        """Get the connection status of each private endpoint on a workspace.
+
+        Args:
+            workspace: An `azure.mgmt.databricks.models.Workspace`.
+
+        Returns:
+            One status (`Approved`, `Pending`, `Rejected` or `Disconnected`)
+            per connection that reports one.
+        """
+        statuses = []
+        for connection in (
+            getattr(workspace, "private_endpoint_connections", None) or []
+        ):
+            state = getattr(
+                getattr(connection, "properties", None),
+                "private_link_service_connection_state",
+                None,
+            )
+            status = getattr(state, "status", None)
+            if status:
+                statuses.append(status)
+        return statuses
 
 
 class ManagedDiskEncryption(BaseModel):
@@ -107,12 +151,18 @@ class DatabricksWorkspace(BaseModel):
         id: The unique identifier of the workspace.
         name: The name of the workspace.
         location: The Azure region where the workspace is deployed.
+        public_network_access: Whether public network access is "Enabled" or "Disabled", if configured.
+        no_public_ip_enabled: Whether secure cluster connectivity (no public IP) is enabled. None when the workspace does not expose this classic-compute setting (e.g. serverless workspaces).
         custom_managed_vnet_id: The ID of the custom managed virtual network, if configured.
         managed_disk_encryption: The encryption settings for the workspace's managed disks.
+        private_endpoint_connection_statuses: The connection status of each private endpoint on the workspace.
     """
 
     id: str
     name: str
     location: str
+    public_network_access: Optional[str] = None
+    no_public_ip_enabled: Optional[bool] = None
     custom_managed_vnet_id: Optional[str] = None
     managed_disk_encryption: Optional[ManagedDiskEncryption] = None
+    private_endpoint_connection_statuses: list[str] = []

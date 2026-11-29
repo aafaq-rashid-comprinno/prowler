@@ -1,6 +1,5 @@
 "use client";
 
-import { Select, SelectItem } from "@heroui/select";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ShieldIcon, UserIcon } from "lucide-react";
 import { Dispatch, SetStateAction } from "react";
@@ -8,10 +7,16 @@ import { Controller, useForm } from "react-hook-form";
 import * as z from "zod";
 
 import { updateUser, updateUserRole } from "@/actions/users/users";
-import { Card } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomInput } from "@/components/ui/custom";
-import { Form, FormButtons } from "@/components/ui/form";
+import { Card, useToast } from "@/components/shadcn";
+import { CustomInput } from "@/components/shadcn/custom";
+import { Form, FormButtons } from "@/components/shadcn/form";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/shadcn/select/select";
 import { editUserFormSchema } from "@/types";
 
 export const EditForm = ({
@@ -55,7 +60,7 @@ export const EditForm = ({
     if (values.name !== undefined) {
       formData.append("name", values.name);
     }
-    if (values.email !== undefined) {
+    if (values.email !== undefined && values.email !== userEmail) {
       formData.append("email", values.email);
     }
     if (values.company_name !== undefined) {
@@ -115,12 +120,12 @@ export const EditForm = ({
           variant="inner"
           className="flex flex-row items-center justify-center gap-4"
         >
-          <div className="text-small flex items-center">
+          <div className="flex items-center text-sm">
             <UserIcon className="mr-2 h-4 w-4" />
             <span className="text-text-neutral-secondary">Name:</span>
             <span className="ml-2 font-semibold">{userName}</span>
           </div>
-          <div className="text-small flex items-center">
+          <div className="flex items-center text-sm">
             <ShieldIcon className="mr-2 h-4 w-4" />
             <span className="text-text-neutral-secondary">Role:</span>
             <span className="ml-2 font-semibold">
@@ -168,29 +173,22 @@ export const EditForm = ({
           />
         </div>
 
-        <div>
+        <div className="flex flex-col gap-1.5">
           <Controller
             name="role"
             control={form.control}
             render={({ field }) => (
-              <Select
-                {...field}
-                label="Role"
-                labelPlacement="outside"
-                placeholder="Select a role"
-                classNames={{
-                  selectorIcon: "right-2",
-                }}
-                variant="bordered"
-                selectedKeys={[field.value || ""]}
-                onSelectionChange={(selected) => {
-                  const selectedKey = Array.from(selected).pop();
-                  field.onChange(selectedKey || "");
-                }}
-              >
-                {roles.map((role: { id: string; name: string }) => (
-                  <SelectItem key={role.id}>{role.name}</SelectItem>
-                ))}
+              <Select value={field.value} onValueChange={field.onChange}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Select a role" />
+                </SelectTrigger>
+                <SelectContent>
+                  {roles.map((role: { id: string; name: string }) => (
+                    <SelectItem key={role.id} value={role.id}>
+                      {role.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
               </Select>
             )}
           />

@@ -1,15 +1,14 @@
 "use client";
-import { Divider } from "@heroui/divider";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { SaveIcon } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import * as z from "zod";
 
 import { createProviderGroup } from "@/actions/manage-groups";
-import { Button } from "@/components/shadcn";
-import { useToast } from "@/components/ui";
-import { CustomDropdownSelection, CustomInput } from "@/components/ui/custom";
-import { Form } from "@/components/ui/form";
+import { Button, Separator, useToast } from "@/components/shadcn";
+import { CustomInput } from "@/components/shadcn/custom";
+import { Form } from "@/components/shadcn/form";
+import { EnhancedMultiSelect } from "@/components/shadcn/select/enhanced-multi-select";
 import { ApiError } from "@/types";
 
 const addGroupSchema = z.object({
@@ -39,6 +38,14 @@ export const AddGroupForm = ({
   });
 
   const isLoading = form.formState.isSubmitting;
+  const providerOptions = providers.map((provider) => ({
+    label: provider.name,
+    value: provider.id,
+  }));
+  const roleOptions = roles.map((role) => ({
+    label: role.name,
+    value: role.id,
+  }));
 
   const onSubmitClient = async (values: FormValues) => {
     try {
@@ -95,7 +102,7 @@ export const AddGroupForm = ({
           description: "The group was created successfully.",
         });
       }
-    } catch (error) {
+    } catch (_error) {
       toast({
         variant: "destructive",
         title: "Error",
@@ -128,15 +135,19 @@ export const AddGroupForm = ({
           name="providers"
           control={form.control}
           render={({ field }) => (
-            <CustomDropdownSelection
-              label="Select Providers"
-              name="providers"
-              values={providers}
-              selectedKeys={field.value || []}
-              onChange={(name, selectedValues) =>
-                field.onChange(selectedValues)
-              }
-            />
+            <div className="flex flex-col gap-2">
+              <EnhancedMultiSelect
+                options={providerOptions}
+                onValueChange={field.onChange}
+                defaultValue={field.value || []}
+                placeholder="Select providers"
+                aria-label="Select providers"
+                searchable={true}
+                hideSelectAll={true}
+                emptyIndicator="No results found"
+                resetOnDefaultValueChange={true}
+              />
+            </div>
           )}
         />
         {form.formState.errors.providers && (
@@ -144,9 +155,9 @@ export const AddGroupForm = ({
             {form.formState.errors.providers.message}
           </p>
         )}
-        <Divider orientation="horizontal" className="mb-2" />
+        <Separator orientation="horizontal" className="mb-2" />
 
-        <p className="text-small text-default-500">
+        <p className="text-text-neutral-tertiary text-sm">
           Roles can also be associated with the group. This step is optional and
           can be completed later if needed or from the Roles page.
         </p>
@@ -155,15 +166,19 @@ export const AddGroupForm = ({
           name="roles"
           control={form.control}
           render={({ field }) => (
-            <CustomDropdownSelection
-              label="Select Roles"
-              name="roles"
-              values={roles}
-              selectedKeys={field.value || []}
-              onChange={(name, selectedValues) =>
-                field.onChange(selectedValues)
-              }
-            />
+            <div className="flex flex-col gap-2">
+              <EnhancedMultiSelect
+                options={roleOptions}
+                onValueChange={field.onChange}
+                defaultValue={field.value || []}
+                placeholder="Select roles"
+                aria-label="Select roles"
+                searchable={true}
+                hideSelectAll={true}
+                emptyIndicator="No results found"
+                resetOnDefaultValueChange={true}
+              />
+            </div>
           )}
         />
         {form.formState.errors.roles && (

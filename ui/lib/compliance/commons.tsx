@@ -7,11 +7,17 @@ import {
   REQUIREMENT_STATUS,
   RequirementItemData,
   RequirementsData,
+  RequirementsTotals,
   RequirementStatus,
   TOP_FAILED_DATA_TYPE,
   TopFailedDataType,
   TopFailedResult,
 } from "@/types/compliance";
+
+// Note shown when a requirement fails only because the applied scan config
+// does not satisfy its requirements, even though every finding passed.
+export const INVALID_CONFIG_NOTE =
+  "Marked as FAIL because the applied scan configuration does not meet this requirement, even though all findings passed.";
 
 // Type for the internal map used in getTopFailedSections
 interface FailedSectionData {
@@ -61,7 +67,7 @@ const incrementFailedCount = (
 };
 
 export const updateCounters = (
-  target: { pass: number; fail: number; manual: number },
+  target: RequirementsTotals,
   status: RequirementStatus,
 ) => {
   if (status === REQUIREMENT_STATUS.MANUAL) {
@@ -71,6 +77,14 @@ export const updateCounters = (
   } else if (status === REQUIREMENT_STATUS.FAIL) {
     target.fail++;
   }
+};
+
+export const getStatusCounters = (
+  status: RequirementStatus,
+): RequirementsTotals => {
+  const counters: RequirementsTotals = { pass: 0, fail: 0, manual: 0 };
+  updateCounters(counters, status);
+  return counters;
 };
 
 export const getTopFailedSections = (

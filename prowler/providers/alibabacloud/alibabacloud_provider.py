@@ -1,11 +1,17 @@
 import os
 import pathlib
+import socket
 
 from alibabacloud_credentials.client import Client as CredClient
 from alibabacloud_credentials.models import Config as CredConfig
 from alibabacloud_sts20150401.client import Client as StsClient
 from alibabacloud_tea_openapi import models as open_api_models
+from alibabacloud_tea_openapi.exceptions import ClientException
 from colorama import Fore, Style
+from darabonba.exceptions import RetryError
+from darabonba.policy.retry import RetryCondition, RetryOptions
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import Timeout as RequestsTimeout
 
 from prowler.config.config import (
     default_config_file_path,
@@ -17,9 +23,12 @@ from prowler.lib.utils.utils import print_boxes
 from prowler.providers.alibabacloud.config import (
     ALIBABACLOUD_DEFAULT_REGION,
     ALIBABACLOUD_REGIONS,
+    ALIBABACLOUD_STS_MAX_ATTEMPTS,
+    ALIBABACLOUD_STS_RETRY_DELAY_MS,
     ROLE_SESSION_NAME,
 )
 from prowler.providers.alibabacloud.exceptions.exceptions import (
+    AlibabaCloudConnectionError,
     AlibabaCloudInvalidCredentialsError,
     AlibabaCloudNoCredentialsError,
     AlibabaCloudSetUpSessionError,
@@ -32,6 +41,61 @@ from prowler.providers.alibabacloud.models import (
 )
 from prowler.providers.common.models import Audit_Metadata, Connection
 from prowler.providers.common.provider import Provider
+
+
+def _exception_chain(error: Exception):
+    """Yield structured exceptions wrapped by SDK and Python exception chains."""
+    pending = [error]
+    seen = set()
+
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+
+        for attribute in ("inner_exception", "__cause__", "__context__"):
+            nested = getattr(current, attribute, None)
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+
+
+def _is_connection_error(error: Exception) -> bool:
+    """Return whether an SDK exception chain contains a transport failure."""
+    connection_errors = (
+        ConnectionError,
+        TimeoutError,
+        socket.gaierror,
+        RetryError,
+        RequestsConnectionError,
+        RequestsTimeout,
+    )
+    return any(
+        isinstance(exception, connection_errors)
+        for exception in _exception_chain(error)
+    )
+
+
+def _is_authentication_error(error: Exception) -> bool:
+    """Return whether an SDK exception chain contains an authentication failure."""
+    authentication_code_prefixes = (
+        "InvalidAccessKeyId",
+        "InvalidSecurityToken",
+        "MissingSecurityToken",
+        "SecurityTokenExpired",
+        "SignatureDoesNotMatch",
+    )
+    for exception in _exception_chain(error):
+        if not isinstance(exception, ClientException):
+            continue
+        code = exception.code or ""
+        if exception.status_code == 401 or code == "InvalidCredentials":
+            return True
+        if code.startswith(authentication_code_prefixes):
+            return True
+    return False
 
 
 class AlibabacloudProvider(Provider):
@@ -53,6 +117,7 @@ class AlibabacloudProvider(Provider):
     """
 
     _type: str = "alibabacloud"
+    sdk_only: bool = False
     _identity: AlibabaCloudIdentityInfo
     _session: AlibabaCloudSession
     _audit_resources: list = []
@@ -75,6 +140,9 @@ class AlibabacloudProvider(Provider):
         mutelist_path: str = None,
         mutelist_content: dict = None,
         fixer_config: dict = {},
+        access_key_id: str = None,
+        access_key_secret: str = None,
+        security_token: str = None,
     ):
         """
         Initialize the AlibabaCloudProvider.
@@ -91,6 +159,9 @@ class AlibabacloudProvider(Provider):
             mutelist_path: Path to the mutelist file
             mutelist_content: Content of the mutelist file
             fixer_config: Fixer configuration dictionary
+            access_key_id: Alibaba Cloud Access Key ID
+            access_key_secret: Alibaba Cloud Access Key Secret
+            security_token: STS Security Token (for temporary credentials)
 
         Raises:
             AlibabaCloudSetUpSessionError: If an error occurs during the setup process.
@@ -107,6 +178,7 @@ class AlibabacloudProvider(Provider):
                     - alibabacloud = AlibabacloudProvider(regions=["cn-hangzhou", "cn-shanghai"])  # Specific regions
                     - alibabacloud = AlibabacloudProvider(role_arn="acs:ram::...:role/ProwlerRole")
                     - alibabacloud = AlibabacloudProvider(ecs_ram_role="ECS-Prowler-Role")
+                    - alibabacloud = AlibabacloudProvider(access_key_id="LTAI...", access_key_secret="...")
         """
         logger.info("Initializing Alibaba Cloud Provider ...")
 
@@ -118,6 +190,9 @@ class AlibabacloudProvider(Provider):
             ecs_ram_role=ecs_ram_role,
             oidc_role_arn=oidc_role_arn,
             credentials_uri=credentials_uri,
+            access_key_id=access_key_id,
+            access_key_secret=access_key_secret,
+            security_token=security_token,
         )
         logger.info("Alibaba Cloud session configured successfully")
 
@@ -234,6 +309,9 @@ class AlibabacloudProvider(Provider):
         ecs_ram_role: str = None,
         oidc_role_arn: str = None,
         credentials_uri: str = None,
+        access_key_id: str = None,
+        access_key_secret: str = None,
+        security_token: str = None,
     ) -> AlibabaCloudSession:
         """
         Set up the Alibaba Cloud session.
@@ -244,6 +322,9 @@ class AlibabacloudProvider(Provider):
             ecs_ram_role: Name of the RAM role attached to an ECS instance
             oidc_role_arn: ARN of the RAM role for OIDC authentication
             credentials_uri: URI to retrieve credentials from an external service
+            access_key_id: Alibaba Cloud Access Key ID
+            access_key_secret: Alibaba Cloud Access Key Secret
+            security_token: STS Security Token (for temporary credentials)
 
         Returns:
             AlibabaCloudSession object
@@ -275,25 +356,22 @@ class AlibabacloudProvider(Provider):
             if not ecs_ram_role and "ALIBABA_CLOUD_ECS_METADATA" in os.environ:
                 ecs_ram_role = os.environ["ALIBABA_CLOUD_ECS_METADATA"]
 
-            # Check for access key credentials from environment variables only
+            # Check for access key credentials from parameters first, then fall back to environment variables
             # Support both ALIBABA_CLOUD_* and ALIYUN_* prefixes for compatibility
-            # Note: We intentionally do NOT support credentials via CLI arguments for security reasons
-            access_key_id = None
-            access_key_secret = None
-            security_token = None
+            if not access_key_id:
+                if "ALIBABA_CLOUD_ACCESS_KEY_ID" in os.environ:
+                    access_key_id = os.environ["ALIBABA_CLOUD_ACCESS_KEY_ID"]
+                elif "ALIYUN_ACCESS_KEY_ID" in os.environ:
+                    access_key_id = os.environ["ALIYUN_ACCESS_KEY_ID"]
 
-            if "ALIBABA_CLOUD_ACCESS_KEY_ID" in os.environ:
-                access_key_id = os.environ["ALIBABA_CLOUD_ACCESS_KEY_ID"]
-            elif "ALIYUN_ACCESS_KEY_ID" in os.environ:
-                access_key_id = os.environ["ALIYUN_ACCESS_KEY_ID"]
-
-            if "ALIBABA_CLOUD_ACCESS_KEY_SECRET" in os.environ:
-                access_key_secret = os.environ["ALIBABA_CLOUD_ACCESS_KEY_SECRET"]
-            elif "ALIYUN_ACCESS_KEY_SECRET" in os.environ:
-                access_key_secret = os.environ["ALIYUN_ACCESS_KEY_SECRET"]
+            if not access_key_secret:
+                if "ALIBABA_CLOUD_ACCESS_KEY_SECRET" in os.environ:
+                    access_key_secret = os.environ["ALIBABA_CLOUD_ACCESS_KEY_SECRET"]
+                elif "ALIYUN_ACCESS_KEY_SECRET" in os.environ:
+                    access_key_secret = os.environ["ALIYUN_ACCESS_KEY_SECRET"]
 
             # Check for STS security token (for temporary credentials)
-            if "ALIBABA_CLOUD_SECURITY_TOKEN" in os.environ:
+            if not security_token and "ALIBABA_CLOUD_SECURITY_TOKEN" in os.environ:
                 security_token = os.environ["ALIBABA_CLOUD_SECURITY_TOKEN"]
 
             # Check for RAM role assumption from CLI arguments or environment
@@ -421,6 +499,7 @@ class AlibabacloudProvider(Provider):
             AlibabaCloudCallerIdentity: An object containing the caller identity information.
 
         Raises:
+            AlibabaCloudConnectionError: If STS cannot be reached after retries.
             AlibabaCloudInvalidCredentialsError: If credentials are invalid.
         """
         try:
@@ -431,6 +510,18 @@ class AlibabacloudProvider(Provider):
             sts_config = open_api_models.Config(
                 access_key_id=cred.access_key_id,
                 access_key_secret=cred.access_key_secret,
+                retry_options=RetryOptions(
+                    retryCondition=[
+                        RetryCondition(
+                            maxAttempts=ALIBABACLOUD_STS_MAX_ATTEMPTS,
+                            exception=["RetryError"],
+                            backoff={
+                                "policy": "Fixed",
+                                "period": ALIBABACLOUD_STS_RETRY_DELAY_MS,
+                            },
+                        )
+                    ]
+                ),
             )
             if cred.security_token:
                 sts_config.security_token = cred.security_token
@@ -463,10 +554,17 @@ class AlibabacloudProvider(Provider):
 
         except Exception as sts_error:
             logger.error(f"Could not get caller identity from STS: {sts_error}. ")
-            raise AlibabaCloudInvalidCredentialsError(
-                file=pathlib.Path(__file__).name,
-                original_exception=sts_error,
-            )
+            if _is_authentication_error(sts_error):
+                raise AlibabaCloudInvalidCredentialsError(
+                    file=pathlib.Path(__file__).name,
+                    original_exception=sts_error,
+                ) from sts_error
+            if _is_connection_error(sts_error):
+                raise AlibabaCloudConnectionError(
+                    file=pathlib.Path(__file__).name,
+                    original_exception=sts_error,
+                ) from sts_error
+            raise
 
     @staticmethod
     def get_profile_region() -> str:
@@ -695,6 +793,9 @@ class AlibabacloudProvider(Provider):
 
     @staticmethod
     def test_connection(
+        access_key_id: str = None,
+        access_key_secret: str = None,
+        security_token: str = None,
         role_arn: str = None,
         role_session_name: str = None,
         ecs_ram_role: str = None,
@@ -707,6 +808,9 @@ class AlibabacloudProvider(Provider):
         Test the connection to Alibaba Cloud with the provided credentials.
 
         Args:
+            access_key_id: Alibaba Cloud Access Key ID (for static credentials)
+            access_key_secret: Alibaba Cloud Access Key Secret (for static credentials)
+            security_token: STS Security Token (for temporary credentials)
             role_arn: ARN of the RAM role to assume
             role_session_name: Session name when assuming the RAM role
             ecs_ram_role: Name of the RAM role attached to an ECS instance
@@ -722,6 +826,7 @@ class AlibabacloudProvider(Provider):
 
         Raises:
             AlibabaCloudSetUpSessionError: If there is an error setting up the session.
+            AlibabaCloudConnectionError: If STS cannot be reached after retries.
             AlibabaCloudInvalidCredentialsError: If there is an authentication error.
             Exception: If there is an unexpected error.
 
@@ -734,17 +839,24 @@ class AlibabacloudProvider(Provider):
                     raise_on_exception=False
                 )
             Connection(is_connected=True, Error=None)
+            >>> AlibabacloudProvider.test_connection(
+                    access_key_id="LTAI...",
+                    access_key_secret="...",
+                    raise_on_exception=False
+                )
+            Connection(is_connected=True, Error=None)
         """
         try:
-            session = None
-
-            # Setup session
+            # Setup session - pass credentials directly instead of using env vars
             session = AlibabacloudProvider.setup_session(
                 role_arn=role_arn,
                 role_session_name=role_session_name,
                 ecs_ram_role=ecs_ram_role,
                 oidc_role_arn=oidc_role_arn,
                 credentials_uri=credentials_uri,
+                access_key_id=access_key_id,
+                access_key_secret=access_key_secret,
+                security_token=security_token,
             )
 
             # Validate credentials
@@ -755,10 +867,6 @@ class AlibabacloudProvider(Provider):
 
             # Validate provider_id if provided
             if provider_id and caller_identity.account_id != provider_id:
-                from prowler.providers.alibabacloud.exceptions.exceptions import (
-                    AlibabaCloudInvalidCredentialsError,
-                )
-
                 raise AlibabaCloudInvalidCredentialsError(
                     file=pathlib.Path(__file__).name,
                     message=f"Provider ID mismatch: expected '{provider_id}', got '{caller_identity.account_id}'",
@@ -785,6 +893,14 @@ class AlibabacloudProvider(Provider):
             if raise_on_exception:
                 raise auth_error
             return Connection(error=auth_error)
+
+        except AlibabaCloudConnectionError as connection_error:
+            logger.error(
+                f"{connection_error.__class__.__name__}[{connection_error.__traceback__.tb_lineno}]: {connection_error}"
+            )
+            if raise_on_exception:
+                raise connection_error
+            return Connection(error=connection_error)
 
         except Exception as error:
             logger.critical(

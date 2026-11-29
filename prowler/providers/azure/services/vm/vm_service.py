@@ -20,10 +20,14 @@ class VirtualMachines(AzureService):
         logger.info("VirtualMachines - Getting virtual machines...")
         virtual_machines = {}
 
-        for subscription_name, client in self.clients.items():
+        for subscription_id, client in self.clients.items():
             try:
-                virtual_machines_list = client.virtual_machines.list_all()
-                virtual_machines.update({subscription_name: {}})
+                virtual_machines.update({subscription_id: {}})
+                virtual_machines_list = self.list_with_rg_scope(
+                    subscription_id,
+                    client.virtual_machines.list_all,
+                    client.virtual_machines.list,
+                )
 
                 for vm in virtual_machines_list:
                     storage_profile = getattr(vm, "storage_profile", None)
@@ -72,6 +76,7 @@ class VirtualMachines(AzureService):
                                 disable_password_authentication=getattr(
                                     linux_conf, "disable_password_authentication", False
                                 )
+                                or False
                             )
 
                     # Convert Azure SDK SecurityProfile to custom SecurityProfile dataclass
@@ -86,10 +91,12 @@ class VirtualMachines(AzureService):
                             uefi_settings = UefiSettings(
                                 secure_boot_enabled=getattr(
                                     azure_uefi_settings, "secure_boot_enabled", False
-                                ),
+                                )
+                                or False,
                                 v_tpm_enabled=getattr(
                                     azure_uefi_settings, "v_tpm_enabled", False
-                                ),
+                                )
+                                or False,
                             )
                         security_profile = SecurityProfile(
                             security_type=getattr(
@@ -98,7 +105,7 @@ class VirtualMachines(AzureService):
                             uefi_settings=uefi_settings,
                         )
 
-                    virtual_machines[subscription_name].update(
+                    virtual_machines[subscription_id].update(
                         {
                             vm.id: VirtualMachine(
                                 resource_id=vm.id,
@@ -138,25 +145,54 @@ class VirtualMachines(AzureService):
                                     "id",
                                     None,
                                 ),
+                                image=self._get_image_details(
+                                    getattr(storage_profile, "image_reference", None)
+                                ),
                                 linux_configuration=linux_configuration,
                             )
                         }
                     )
             except Exception as error:
                 logger.error(
-                    f"Subscription name: {subscription_name} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                    f"Subscription ID: {subscription_id} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                 )
 
         return virtual_machines
+
+    @staticmethod
+    def _get_image_details(image_reference) -> Optional["VirtualMachineImage"]:
+        """Every name Azure reports for the image a VM was created from."""
+        if image_reference is None:
+            return None
+        fields = {
+            "id": getattr(image_reference, "id", None),
+            "publisher": getattr(image_reference, "publisher", None),
+            "offer": getattr(image_reference, "offer", None),
+            "sku": getattr(image_reference, "sku", None),
+            "version": getattr(image_reference, "exact_version", None)
+            or getattr(image_reference, "version", None),
+            "shared_gallery_image_id": getattr(
+                image_reference, "shared_gallery_image_id", None
+            ),
+            "community_gallery_image_id": getattr(
+                image_reference, "community_gallery_image_id", None
+            ),
+        }
+        fields = {k: v for k, v in fields.items() if isinstance(v, str) and v}
+        return VirtualMachineImage(**fields) if fields else None
 
     def _get_disks(self):
         logger.info("VirtualMachines - Getting disks...")
         disks = {}
 
-        for subscription_name, client in self.clients.items():
+        for subscription_id, client in self.clients.items():
             try:
-                disks_list = client.disks.list()
-                disks.update({subscription_name: {}})
+                disks.update({subscription_id: {}})
+                disks_list = self.list_with_rg_scope(
+                    subscription_id,
+                    client.disks.list,
+                    client.disks.list_by_resource_group,
+                )
 
                 for disk in disks_list:
                     vms_attached = []
@@ -164,7 +200,7 @@ class VirtualMachines(AzureService):
                         vms_attached.append(disk.managed_by)
                     if disk.managed_by_extended:
                         vms_attached.extend(disk.managed_by_extended)
-                    disks[subscription_name].update(
+                    disks[subscription_id].update(
                         {
                             disk.unique_id: Disk(
                                 resource_id=disk.id,
@@ -179,7 +215,7 @@ class VirtualMachines(AzureService):
                     )
             except Exception as error:
                 logger.error(
-                    f"Subscription name: {subscription_name} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                    f"Subscription ID: {subscription_id} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                 )
 
         return disks
@@ -191,7 +227,7 @@ class VirtualMachines(AzureService):
         Returns:
             A nested dictionary with the following structure:
             {
-                "subscription_name": {
+                "subscription_id": {
                     "vm_scale_set_id": VirtualMachineScaleSet()
                 }
             }
@@ -200,11 +236,15 @@ class VirtualMachines(AzureService):
             "VirtualMachines - Getting VM scale sets and their load balancer associations..."
         )
         vm_scale_sets = {}
-        for subscription_name, client in self.clients.items():
+        for subscription_id, client in self.clients.items():
             try:
-                scale_sets = client.virtual_machine_scale_sets.list_all()
-                vm_scale_sets[subscription_name] = {}
-                for scale_set in scale_sets:
+                vm_scale_sets[subscription_id] = {}
+                scale_sets_list = self.list_with_rg_scope(
+                    subscription_id,
+                    client.virtual_machine_scale_sets.list_all,
+                    client.virtual_machine_scale_sets.list,
+                )
+                for scale_set in scale_sets_list:
                     backend_pools = []
                     nic_configs = []
                     virtual_machine_profile = getattr(
@@ -235,9 +275,9 @@ class VirtualMachines(AzureService):
                                         backend_pools.append(pool.id)
                     # Get instance IDs using the private method
                     instance_ids = self._get_vmss_instance_ids(
-                        subscription_name, scale_set.id
+                        subscription_id, scale_set.id
                     )
-                    vm_scale_sets[subscription_name][scale_set.id] = (
+                    vm_scale_sets[subscription_id][scale_set.id] = (
                         VirtualMachineScaleSet(
                             resource_id=scale_set.id,
                             resource_name=scale_set.name,
@@ -248,28 +288,28 @@ class VirtualMachines(AzureService):
                     )
             except Exception as error:
                 logger.error(
-                    f"Subscription name: {subscription_name} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+                    f"Subscription ID: {subscription_id} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
                 )
         return vm_scale_sets
 
     def _get_vmss_instance_ids(
-        self, subscription_name: str, scale_set_id: str
+        self, subscription_id: str, scale_set_id: str
     ) -> list[str]:
         """
         Given a subscription and scale set ID, return the list of VM instance IDs in the scale set.
 
         Args:
-            subscription_name: The name of the subscription.
+            subscription_id: The name of the subscription.
             scale_set_id: The ID of the scale set.
 
         Returns:
             A list of VM instance IDs that compose the scale set.
         """
         logger.info(
-            f"VirtualMachines - Getting VM scale set instance IDs for {scale_set_id} in {subscription_name}..."
+            f"VirtualMachines - Getting VM scale set instance IDs for {scale_set_id} in {subscription_id}..."
         )
         vm_instance_ids = []
-        client = self.clients.get(subscription_name, None)
+        client = self.clients.get(subscription_id, None)
         try:
             resource_id_parts = scale_set_id.split("/")
             resource_group = ""
@@ -337,6 +377,44 @@ class LinuxConfiguration(BaseModel):
     disable_password_authentication: bool
 
 
+class VirtualMachineImage(BaseModel):
+    """The image a VM was created from: a marketplace reference or a gallery or custom image id."""
+
+    id: Optional[str] = None
+    publisher: Optional[str] = None
+    offer: Optional[str] = None
+    sku: Optional[str] = None
+    version: Optional[str] = None
+    shared_gallery_image_id: Optional[str] = None
+    community_gallery_image_id: Optional[str] = None
+
+    @property
+    def names(self) -> list[str]:
+        """Every name worth matching: the image name in each id, then offer/SKU.
+
+        Only the image segment of an id is a name. The whole id would let a
+        pattern match the subscription, resource group or gallery instead.
+        """
+        names = []
+        for image_id in (
+            self.id,
+            self.shared_gallery_image_id,
+            self.community_gallery_image_id,
+        ):
+            if image_id:
+                parts = [part for part in image_id.split("/") if part]
+                # .../images/<definition-or-name>[/versions/<version>]; the last
+                # "images" segment, since a gallery may itself be named so.
+                keys = [
+                    i for i, part in enumerate(parts[:-1]) if part.lower() == "images"
+                ]
+                if keys:
+                    names.append(parts[keys[-1] + 1])
+        if self.offer or self.sku:
+            names.append("-".join(p for p in (self.offer, self.sku, self.version) if p))
+        return names
+
+
 class VirtualMachine(BaseModel):
     resource_id: str
     resource_name: str
@@ -346,6 +424,7 @@ class VirtualMachine(BaseModel):
     storage_profile: Optional[StorageProfile] = None
     vm_size: Optional[str] = None
     image_reference: Optional[str] = None
+    image: Optional[VirtualMachineImage] = None
     linux_configuration: Optional[LinuxConfiguration] = None
 
 

@@ -1,5 +1,8 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
+from azure.mgmt.compute import models as compute_models
+
 from prowler.providers.azure.services.vm.vm_service import (
     Disk,
     LinuxConfiguration,
@@ -14,6 +17,8 @@ from prowler.providers.azure.services.vm.vm_service import (
 )
 from tests.providers.azure.azure_fixtures import (
     AZURE_SUBSCRIPTION_ID,
+    RESOURCE_GROUP,
+    RESOURCE_GROUP_LIST,
     set_mocked_azure_provider,
 )
 
@@ -108,6 +113,146 @@ def mock_vm_get_virtual_machines_with_linux(_):
             )
         }
     }
+
+
+@pytest.fixture
+def vm_service_factory():
+    def _build(mock_client, resource_groups):
+        with (
+            patch.object(VirtualMachines, "_get_virtual_machines", return_value={}),
+            patch.object(VirtualMachines, "_get_disks", return_value={}),
+            patch.object(VirtualMachines, "_get_vm_scale_sets", return_value={}),
+        ):
+            vm_service = VirtualMachines(set_mocked_azure_provider())
+
+        vm_service.clients = {AZURE_SUBSCRIPTION_ID: mock_client}
+        vm_service.resource_groups = resource_groups
+        return vm_service
+
+    return _build
+
+
+@pytest.mark.parametrize(
+    "resource_groups", [None, {AZURE_SUBSCRIPTION_ID: [RESOURCE_GROUP]}]
+)
+@pytest.mark.parametrize(
+    "flag",
+    ["disable_password_authentication", "secure_boot_enabled", "v_tpm_enabled"],
+)
+@pytest.mark.parametrize("value", ["omitted", None, False, True])
+def test_get_virtual_machines_nullable_security_flags(
+    vm_service_factory, resource_groups, flag, value
+):
+    linux_flags = {"disable_password_authentication": True}
+    uefi_flags = {"secure_boot_enabled": True, "v_tpm_enabled": True}
+    flags = linux_flags if flag == "disable_password_authentication" else uefi_flags
+    if value == "omitted":
+        flags.pop(flag)
+    else:
+        flags[flag] = value
+
+    vm = compute_models.VirtualMachine(
+        location="westeurope",
+        os_profile=compute_models.OSProfile(
+            linux_configuration=compute_models.LinuxConfiguration(**linux_flags)
+        ),
+        security_profile=compute_models.SecurityProfile(
+            security_type="TrustedLaunch",
+            uefi_settings=compute_models.UefiSettings(**uefi_flags),
+        ),
+    )
+    following_vm = compute_models.VirtualMachine(
+        location="westeurope",
+        os_profile=compute_models.OSProfile(
+            linux_configuration=compute_models.LinuxConfiguration(
+                disable_password_authentication=True
+            )
+        ),
+        security_profile=compute_models.SecurityProfile(
+            security_type="TrustedLaunch",
+            uefi_settings=compute_models.UefiSettings(
+                secure_boot_enabled=True, v_tpm_enabled=True
+            ),
+        ),
+    )
+    # The SDK fills read-only resource metadata when deserializing API responses.
+    for sdk_vm, name in [(vm, "nullable-vm"), (following_vm, "following-vm")]:
+        sdk_vm.id = f"/subscriptions/{AZURE_SUBSCRIPTION_ID}/resourceGroups/{RESOURCE_GROUP}/providers/Microsoft.Compute/virtualMachines/{name}"
+        sdk_vm.name = name
+
+    mock_client = MagicMock()
+    mock_client.virtual_machines.list_all.return_value = [vm, following_vm]
+    mock_client.virtual_machines.list.return_value = [vm, following_vm]
+    service = vm_service_factory(mock_client, resource_groups)
+    service.virtual_machines = service._get_virtual_machines()
+
+    machines = service.virtual_machines[AZURE_SUBSCRIPTION_ID]
+    assert list(machines) == [vm.id, following_vm.id]
+    assert machines[vm.id].resource_name == vm.name
+    assert machines[vm.id].location == vm.location
+    if resource_groups:
+        mock_client.virtual_machines.list.assert_called_once_with(
+            resource_group_name=RESOURCE_GROUP
+        )
+        mock_client.virtual_machines.list_all.assert_not_called()
+    else:
+        mock_client.virtual_machines.list_all.assert_called_once_with()
+        mock_client.virtual_machines.list.assert_not_called()
+
+    expected_enabled = value is True
+    if flag == "disable_password_authentication":
+        assert (
+            machines[vm.id].linux_configuration.disable_password_authentication
+            is expected_enabled
+        )
+        assert (
+            machines[
+                following_vm.id
+            ].linux_configuration.disable_password_authentication
+            is True
+        )
+        with (
+            patch(
+                "prowler.providers.common.provider.Provider.get_global_provider",
+                return_value=set_mocked_azure_provider(),
+            ),
+            patch(
+                "prowler.providers.azure.services.vm.vm_linux_enforce_ssh_authentication.vm_linux_enforce_ssh_authentication.vm_client",
+                new=service,
+            ),
+        ):
+            from prowler.providers.azure.services.vm.vm_linux_enforce_ssh_authentication.vm_linux_enforce_ssh_authentication import (
+                vm_linux_enforce_ssh_authentication,
+            )
+
+            findings = vm_linux_enforce_ssh_authentication().execute()
+    else:
+        assert (
+            getattr(machines[vm.id].security_profile.uefi_settings, flag)
+            is expected_enabled
+        )
+        assert getattr(machines[following_vm.id].security_profile.uefi_settings, flag)
+        with (
+            patch(
+                "prowler.providers.common.provider.Provider.get_global_provider",
+                return_value=set_mocked_azure_provider(),
+            ),
+            patch(
+                "prowler.providers.azure.services.vm.vm_trusted_launch_enabled.vm_trusted_launch_enabled.vm_client",
+                new=service,
+            ),
+        ):
+            from prowler.providers.azure.services.vm.vm_trusted_launch_enabled.vm_trusted_launch_enabled import (
+                vm_trusted_launch_enabled,
+            )
+
+            findings = vm_trusted_launch_enabled().execute()
+
+    assert [finding.resource_id for finding in findings] == [vm.id, following_vm.id]
+    assert [finding.status for finding in findings] == [
+        "PASS" if expected_enabled else "FAIL",
+        "PASS",
+    ]
 
 
 @patch(
@@ -401,7 +546,7 @@ class Test_VirtualMachine_SecurityProfile_Validation:
         This tests the actual scenario where Azure SDK objects are converted
         """
 
-        def mock_list_vms(*args, **kwargs):
+        def mock_list_vms(*_args, **_kwargs):
             # Simulate Azure SDK VM object with security_profile
             mock_vm = MagicMock()
             mock_vm.id = "/subscriptions/test/resourceGroups/test-rg/providers/Microsoft.Compute/virtualMachines/test-vm"
@@ -465,3 +610,228 @@ class Test_VirtualMachine_SecurityProfile_Validation:
         assert isinstance(vm.security_profile.uefi_settings, UefiSettings)
         assert vm.security_profile.uefi_settings.secure_boot_enabled is True
         assert vm.security_profile.uefi_settings.v_tpm_enabled is True
+
+
+class Test_VM_get_virtual_machines:
+    def test_get_virtual_machines_no_resource_groups(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machines = MagicMock()
+        mock_client.virtual_machines.list_all.return_value = []
+
+        vm_service = vm_service_factory(mock_client, None)
+
+        result = vm_service._get_virtual_machines()
+
+        mock_client.virtual_machines.list_all.assert_called_once()
+        mock_client.virtual_machines.list.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_virtual_machines_with_resource_group(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machines = MagicMock()
+        mock_client.virtual_machines.list.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: [RESOURCE_GROUP]}
+        )
+
+        result = vm_service._get_virtual_machines()
+
+        mock_client.virtual_machines.list.assert_called_once_with(
+            resource_group_name=RESOURCE_GROUP
+        )
+        mock_client.virtual_machines.list_all.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_virtual_machines_empty_resource_group_for_subscription(
+        self, vm_service_factory
+    ):
+        mock_client = MagicMock()
+        mock_client.virtual_machines = MagicMock()
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: []})
+
+        result = vm_service._get_virtual_machines()
+
+        mock_client.virtual_machines.list.assert_not_called()
+        mock_client.virtual_machines.list_all.assert_not_called()
+        assert result[AZURE_SUBSCRIPTION_ID] == {}
+
+    def test_get_virtual_machines_with_multiple_resource_groups(
+        self, vm_service_factory
+    ):
+        mock_client = MagicMock()
+        mock_client.virtual_machines = MagicMock()
+        mock_client.virtual_machines.list.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: RESOURCE_GROUP_LIST}
+        )
+
+        result = vm_service._get_virtual_machines()
+
+        assert mock_client.virtual_machines.list.call_count == 2
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_virtual_machines_with_mixed_case_resource_group(
+        self, vm_service_factory
+    ):
+        mock_client = MagicMock()
+        mock_client.virtual_machines = MagicMock()
+        mock_client.virtual_machines.list.return_value = []
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: ["RG"]})
+
+        vm_service._get_virtual_machines()
+
+        mock_client.virtual_machines.list.assert_called_once_with(
+            resource_group_name="RG"
+        )
+
+
+class Test_VM_get_disks:
+    def test_get_disks_no_resource_groups(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.disks = MagicMock()
+        mock_client.disks.list.return_value = []
+
+        vm_service = vm_service_factory(mock_client, None)
+
+        result = vm_service._get_disks()
+
+        mock_client.disks.list.assert_called_once()
+        mock_client.disks.list_by_resource_group.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_disks_with_resource_group(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.disks = MagicMock()
+        mock_client.disks.list_by_resource_group.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: [RESOURCE_GROUP]}
+        )
+
+        result = vm_service._get_disks()
+
+        mock_client.disks.list_by_resource_group.assert_called_once_with(
+            resource_group_name=RESOURCE_GROUP
+        )
+        mock_client.disks.list.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_disks_empty_resource_group_for_subscription(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.disks = MagicMock()
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: []})
+
+        result = vm_service._get_disks()
+
+        mock_client.disks.list_by_resource_group.assert_not_called()
+        mock_client.disks.list.assert_not_called()
+        assert result[AZURE_SUBSCRIPTION_ID] == {}
+
+
+class Test_VM_get_vm_scale_sets:
+    def test_get_vm_scale_sets_no_resource_groups(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machine_scale_sets = MagicMock()
+        mock_client.virtual_machine_scale_sets.list_all.return_value = []
+
+        vm_service = vm_service_factory(mock_client, None)
+
+        result = vm_service._get_vm_scale_sets()
+
+        mock_client.virtual_machine_scale_sets.list_all.assert_called_once()
+        mock_client.virtual_machine_scale_sets.list.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_vm_scale_sets_with_resource_group(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machine_scale_sets = MagicMock()
+        mock_client.virtual_machine_scale_sets.list.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: [RESOURCE_GROUP]}
+        )
+
+        result = vm_service._get_vm_scale_sets()
+
+        mock_client.virtual_machine_scale_sets.list.assert_called_once_with(
+            resource_group_name=RESOURCE_GROUP
+        )
+        mock_client.virtual_machine_scale_sets.list_all.assert_not_called()
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_vm_scale_sets_empty_resource_group_for_subscription(
+        self, vm_service_factory
+    ):
+        mock_client = MagicMock()
+        mock_client.virtual_machine_scale_sets = MagicMock()
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: []})
+
+        result = vm_service._get_vm_scale_sets()
+
+        mock_client.virtual_machine_scale_sets.list.assert_not_called()
+        mock_client.virtual_machine_scale_sets.list_all.assert_not_called()
+        assert result[AZURE_SUBSCRIPTION_ID] == {}
+
+
+class Test_VM_get_disks_extra:
+    def test_get_disks_with_multiple_resource_groups(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.disks = MagicMock()
+        mock_client.disks.list_by_resource_group.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: RESOURCE_GROUP_LIST}
+        )
+
+        result = vm_service._get_disks()
+
+        assert mock_client.disks.list_by_resource_group.call_count == 2
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_disks_with_mixed_case_resource_group(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.disks = MagicMock()
+        mock_client.disks.list_by_resource_group.return_value = []
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: ["RG"]})
+
+        vm_service._get_disks()
+
+        mock_client.disks.list_by_resource_group.assert_called_once_with(
+            resource_group_name="RG"
+        )
+
+
+class Test_VM_get_vm_scale_sets_extra:
+    def test_get_vm_scale_sets_with_multiple_resource_groups(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machine_scale_sets = MagicMock()
+        mock_client.virtual_machine_scale_sets.list.return_value = []
+
+        vm_service = vm_service_factory(
+            mock_client, {AZURE_SUBSCRIPTION_ID: RESOURCE_GROUP_LIST}
+        )
+
+        result = vm_service._get_vm_scale_sets()
+
+        assert mock_client.virtual_machine_scale_sets.list.call_count == 2
+        assert AZURE_SUBSCRIPTION_ID in result
+
+    def test_get_vm_scale_sets_with_mixed_case_resource_group(self, vm_service_factory):
+        mock_client = MagicMock()
+        mock_client.virtual_machine_scale_sets = MagicMock()
+        mock_client.virtual_machine_scale_sets.list.return_value = []
+
+        vm_service = vm_service_factory(mock_client, {AZURE_SUBSCRIPTION_ID: ["RG"]})
+
+        vm_service._get_vm_scale_sets()
+
+        mock_client.virtual_machine_scale_sets.list.assert_called_once_with(
+            resource_group_name="RG"
+        )

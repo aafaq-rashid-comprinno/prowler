@@ -3,40 +3,39 @@ import { persist } from "zustand/middleware";
 
 interface UIStoreState {
   isSideMenuOpen: boolean;
-  isMutelistModalOpen: boolean;
   hasProviders: boolean;
-  shouldAutoOpenMutelist: boolean;
+  // True once the server reported a definitive provider count for this session.
+  hasProvidersResolved: boolean;
+  registryEligible: boolean;
 
   openSideMenu: () => void;
   closeSideMenu: () => void;
-  openMutelistModal: () => void;
-  closeMutelistModal: () => void;
   setHasProviders: (value: boolean) => void;
-  requestMutelistModalOpen: () => void;
-  resetMutelistModalRequest: () => void;
+  setRegistryEligible: (value: boolean) => void;
 }
 
 export const useUIStore = create<UIStoreState>()(
   persist(
     (set) => ({
       isSideMenuOpen: false,
-      isMutelistModalOpen: false,
       hasProviders: false,
-      shouldAutoOpenMutelist: false,
+      hasProvidersResolved: false,
+      registryEligible: false,
       openSideMenu: () => set({ isSideMenuOpen: true }),
       closeSideMenu: () => set({ isSideMenuOpen: false }),
-      openMutelistModal: () =>
-        set({
-          isMutelistModalOpen: true,
-          shouldAutoOpenMutelist: false,
-        }),
-      closeMutelistModal: () => set({ isMutelistModalOpen: false }),
-      setHasProviders: (value: boolean) => set({ hasProviders: value }),
-      requestMutelistModalOpen: () => set({ shouldAutoOpenMutelist: true }),
-      resetMutelistModalRequest: () => set({ shouldAutoOpenMutelist: false }),
+      setHasProviders: (value: boolean) =>
+        set({ hasProviders: value, hasProvidersResolved: true }),
+      setRegistryEligible: (value: boolean) => set({ registryEligible: value }),
     }),
     {
       name: "ui-store",
+      // Registry eligibility and the provider-count resolution are per-request
+      // server decisions; persisting them would resurface a stale entry on the
+      // next session before the server seed corrects it.
+      partialize: ({ isSideMenuOpen, hasProviders }) => ({
+        isSideMenuOpen,
+        hasProviders,
+      }),
     },
   ),
 );
